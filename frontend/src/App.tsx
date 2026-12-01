@@ -21,7 +21,7 @@ import { ReportsTab } from './components/tabs/ReportsTab';
 import { JournalEntryModal } from './components/JournalEntryModal';
 import { PaymentReconciliationModal } from './components/PaymentReconciliationModal';
 import type { Customer, Supplier, Item, GLEntryRow, SalesInvoice, PurchaseInvoice, PaymentEntry, StockLedgerRow, FinancialStatements, JournalEntryPayload } from './types/erp';
-import { X, RefreshCw } from 'lucide-react';
+import { X, RefreshCw, Bell, CheckCircle } from 'lucide-react';
 import { API_BASE, GST_SLABS, getErrorMessage, newLine, getNextItemCode } from './utils/erpHelpers';
 import { fieldStyle, getSalesPaymentStatusMap, getPurchasePaymentStatusMap, type DashboardSummary, type LineForm } from './utils/erpHelpers';
 import ReturnsTab from './components/tabs/ReturnsTab';
@@ -61,7 +61,127 @@ function MainERPApp() {
   const [newUnitName, setNewUnitName] = useState('');
   const [newUnitType, setNewUnitType] = useState('MANUFACTURING');
   const [activeUnitId, setActiveUnitId] = useState<string>(() => localStorage.getItem('active_unit_id') || 'all');
+  const [liveNotifications, setLiveNotifications] = useState<any[]>([]);
+  const [showNotifDropdown, setShowNotifDropdown] = useState(false);
+  const [notifBankId, setNotifBankId] = useState<string>('');
 
+
+  const fetchLiveNotifications = useCallback(async () => {
+    if (!isAuthenticated || !activeCompany?.id) return;
+    try {
+      const res = await fetch(`${API_BASE}/accounts/requests/?company_id=${activeCompany.id}`);
+      if (res.ok) {
+        const rows = await res.json();
+        const openOnly = (Array.isArray(rows) ? rows : []).filter((r: any) => r.status === 'OPEN');
+        setLiveNotifications(openOnly);
+      }
+    } catch {}
+  }, [isAuthenticated, activeCompany?.id]);
+
+  useEffect(() => {
+    void fetchLiveNotifications();
+    const timer = setInterval(() => {
+      void fetchLiveNotifications();
+    }, 25000);
+    return () => clearInterval(timer);
+  }, [fetchLiveNotifications, activeUnitId]);
+
+  const [reviewingNotif, setReviewingNotif] = useState<any | null>(null);
+  const [reviewNotifRows, setReviewNotifRows] = useState<any[]>([]);
+  const [reviewNotifTitle, setReviewNotifTitle] = useState('');
+  const [reviewNotifDetails, setReviewNotifDetails] = useState('');
+  const [reviewSaving, setReviewSaving] = useState(false);
+
+  const openNotifReviewModal = (n: any) => {
+    setShowNotifDropdown(false);
+    setReviewingNotif(n);
+    setReviewNotifTitle(n.title || '');
+    setReviewNotifDetails(n.details || '');
+    const items = Array.isArray(n.line_items)
+      ? n.line_items.map((li: any) => ({
+          ...li,
+          payout_mode: ['BANK', 'UPI', 'CASH'].includes(String(li.payout_mode || '').toUpperCase())
+            ? String(li.payout_mode).toUpperCase()
+            : 'BANK',
+          account_details: String(li.account_details || ''),
+        }))
+      : [];
+    setReviewNotifRows(items);
+  };
+
+  const handleSaveNotifReview = async (andPayMode?: 'BANK' | 'CASH') => {
+    if (!activeCompany?.id || !reviewingNotif) return;
+    setReviewSaving(true);
+    try {
+      const updatedItems = reviewNotifRows.map((r) => {
+        const gross = Number(r.gross_amount || r.amount || 0);
+        const pf = Number(r.pf || 0);
+        const pt = Number(r.pt || 0);
+        const esi = Number(r.esi || 0);
+        const other = Number(r.other_deductions || 0);
+        const net = reviewingNotif.request_type === 'SALARY'
+          ? Math.max(0, gross - pf - pt - esi - other)
+          : Number(r.amount || 0);
+        const mLabel = r.payout_mode === 'CASH' ? 'Cash' : r.payout_mode === 'UPI' ? 'UPI' : 'Bank Transfer';
+        const acct = String(r.account_details || '').trim();
+        return {
+          ...r,
+          pf,
+          pt,
+          esi,
+          other_deductions: other,
+          account_details: acct,
+          payout_label: acct ? `${mLabel} (${acct})` : mLabel,
+          amount: net,
+        };
+      });
+      const newTotal = updatedItems.length > 0
+        ? updatedItems.reduce((s, r) => s + Number(r.amount || 0), 0)
+        : Number(reviewingNotif.amount || 0);
+
+      const putRes = await fetch(`${API_BASE}/accounts/requests/${reviewingNotif.id}/?company_id=${activeCompany.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: reviewNotifTitle.trim() || reviewingNotif.title,
+          details: reviewNotifDetails,
+          line_items: updatedItems,
+          amount: newTotal,
+        }),
+      });
+      if (putRes.ok) {
+        if (andPayMode) {
+          await handleQuickNotifPay(reviewingNotif.id, andPayMode);
+        } else {
+          await fetchLiveNotifications();
+        }
+        setReviewingNotif(null);
+      }
+    } catch {}
+    setReviewSaving(false);
+  };
+
+  const handleQuickNotifPay = async (reqId: number, mode: 'BANK' | 'CASH' | 'FUND_UNIT_BANK') => {
+    if (!activeCompany?.id) return;
+    try {
+      const chosenBank = notifBankId || String(bankAccountsList[0]?.id || '');
+      const res = await fetch(`${API_BASE}/accounts/requests/${reqId}/resolve/?company_id=${activeCompany.id}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'CLOSE',
+          payment_mode: mode,
+          bank_account_id: mode === 'BANK' ? chosenBank : undefined,
+          resolved_by: user?.username || 'Head Office',
+          resolution_note: mode === 'FUND_UNIT_BANK' ? '' : `Paid via ${mode === 'CASH' ? 'Cash' : 'Bank Transfer'} from Notification Bell`,
+        }),
+      });
+      if (res.ok) {
+        await fetchLiveNotifications();
+        void loadData(activeCompany.id);
+      }
+    } catch {}
+  };
 
   // Sync logged-in user to localStorage for RBAC API headers
   useEffect(() => {
@@ -77,7 +197,7 @@ function MainERPApp() {
     if (!isAuthenticated || !activeCompany?.id) {
       return;
     }
-    fetch(`${API_BASE}/accounts/bank-accounts/?company_id=${activeCompany.id}`).then((r) => (r.ok ? r.json() : [])).then((b) => setBankAccountsList(Array.isArray(b) ? b : [])).catch(() => {});
+    fetch(`${API_BASE}/accounts/bank-accounts/?company_id=${activeCompany.id}&unit_id=${activeUnitId}`).then((r) => (r.ok ? r.json() : [])).then((b) => setBankAccountsList(Array.isArray(b) ? b : [])).catch(() => {});
     setUnitsLoaded(false);
     fetch(`${API_BASE}/accounts/units/?company_id=${activeCompany.id}`)
       .then((r) => (r.ok ? r.json() : []))
@@ -971,6 +1091,10 @@ function MainERPApp() {
                       setActiveTab('payments');
                     }
                     if (activeCompany?.id) {
+                      fetch(`${API_BASE}/accounts/bank-accounts/?company_id=${activeCompany.id}&unit_id=${val}`)
+                        .then((r) => (r.ok ? r.json() : []))
+                        .then((b) => setBankAccountsList(Array.isArray(b) ? b : []))
+                        .catch(() => {});
                       void loadData(activeCompany.id);
                     }
                   }}
@@ -991,6 +1115,363 @@ function MainERPApp() {
                 >
                   + Unit
                 </button>
+              </div>
+            )}
+
+            {activeCompany && (
+              <div style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNotifDropdown((prev) => !prev);
+                    void fetchLiveNotifications();
+                  }}
+                  title="Live Division Salary & Expense Notifications"
+                  style={{
+                    position: 'relative',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: '36px',
+                    height: '36px',
+                    borderRadius: '8px',
+                    border: '1px solid #cbd5e1',
+                    background: liveNotifications.length > 0 ? '#fef3c7' : '#f8fafc',
+                    color: liveNotifications.length > 0 ? '#b45309' : '#334155',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Bell size={17} />
+                  {liveNotifications.length > 0 && (
+                    <span
+                      style={{
+                        position: 'absolute',
+                        top: '-5px',
+                        right: '-5px',
+                        background: '#dc2626',
+                        color: '#fff',
+                        fontSize: '10px',
+                        fontWeight: 800,
+                        borderRadius: '999px',
+                        padding: '1px 5px',
+                        border: '1.5px solid #fff',
+                      }}
+                    >
+                      {liveNotifications.length}
+                    </span>
+                  )}
+                </button>
+
+                {showNotifDropdown && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      right: 0,
+                      top: '44px',
+                      width: '370px',
+                      maxWidth: '92vw',
+                      background: '#fff',
+                      borderRadius: '10px',
+                      border: '1px solid #cbd5e1',
+                      boxShadow: '0 12px 24px rgba(15,23,42,0.16)',
+                      zIndex: 1200,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div style={{ padding: '10px 14px', background: '#0f172a', color: '#fff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontSize: '12.5px', fontWeight: 700 }}>
+                        Division Alerts ({liveNotifications.length} Open)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowNotifDropdown(false);
+                          setActiveTab('petty_cash' as any);
+                        }}
+                        style={{ background: '#0284c7', color: '#fff', border: 'none', borderRadius: '5px', padding: '3px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        Open Hub
+                      </button>
+                    </div>
+
+                    {bankAccountsList.length > 0 && (activeUnitId === 'all' || businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO') && (
+                      <div style={{ padding: '7px 12px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px' }}>
+                        <span style={{ fontWeight: 700, color: '#475569' }}>Payout Bank:</span>
+                        <select
+                          value={notifBankId || String(bankAccountsList[0]?.id || '')}
+                          onChange={(e) => setNotifBankId(e.target.value)}
+                          style={{ flex: 1, padding: '3px 6px', borderRadius: '4px', border: '1px solid #cbd5e1', fontSize: '11px' }}
+                        >
+                          {bankAccountsList.map((bk: any) => (
+                            <option key={bk.id} value={String(bk.id)}>{bk.account_name}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    <div style={{ maxHeight: '320px', overflowY: 'auto' }}>
+                      {liveNotifications.length === 0 ? (
+                        <div style={{ padding: '20px', textAlign: 'center', color: '#64748b', fontSize: '12.5px' }}>
+                          No pending salary or expense alerts.
+                        </div>
+                      ) : (
+                        liveNotifications.map((n: any) => {
+                          const canPayHere =
+                            (activeUnitId === 'all' || businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO') &&
+                            n.request_type !== 'MATERIAL_PURCHASE';
+                          return (
+                            <div key={n.id} style={{ padding: '10px 14px', borderBottom: '1px solid #f1f5f9', fontSize: '12px' }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, color: '#0f172a' }}>
+                                <span>{n.from_unit_name} • {n.request_type}</span>
+                                <span style={{ color: '#0284c7' }}>{currencySymbol}{Number(n.amount || 0).toFixed(2)}</span>
+                              </div>
+                              <div style={{ color: '#334155', margin: '3px 0' }}>{n.title}</div>
+                              {Array.isArray(n.line_items) && n.line_items.length > 0 && (
+                                <div style={{ fontSize: '11px', color: '#475569', background: '#f8fafc', padding: '4px 6px', borderRadius: '4px', marginTop: '4px' }}>
+                                  {n.line_items.length} item(s) • Bank/UPI: {currencySymbol}
+                                  {n.line_items.filter((x: any) => String(x.payout_mode || 'BANK').toUpperCase() !== 'CASH').reduce((s: number, x: any) => s + Number(x.amount || 0), 0).toFixed(2)}
+                                  {' | '}Cash: {currencySymbol}
+                                  {n.line_items.filter((x: any) => String(x.payout_mode || '').toUpperCase() === 'CASH').reduce((s: number, x: any) => s + Number(x.amount || 0), 0).toFixed(2)}
+                                </div>
+                              )}
+                              <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '6px' }}>
+                                {Array.isArray(n.line_items) && n.line_items.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openNotifReviewModal(n)}
+                                    style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#fef3c7', color: '#92400e', border: '1px solid #f59e0b', borderRadius: '4px', padding: '4px 7px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                  >
+                                    Review / Edit
+                                  </button>
+                                )}
+                                {canPayHere && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleQuickNotifPay(n.id, 'FUND_UNIT_BANK')}
+                                      title="Transfer funds from HO Bank to this Division's allocated Bank Account"
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#4f46e5', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                    >
+                                      Fund Unit Bank
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleQuickNotifPay(n.id, 'BANK')}
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                    >
+                                      <CheckCircle size={12} /> Pay Bank
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleQuickNotifPay(n.id, 'CASH')}
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                    >
+                                      Pay Cash
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {reviewingNotif && (
+              <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1300 }}>
+                <div style={{ background: '#fff', borderRadius: '12px', width: '820px', maxWidth: '96vw', maxHeight: '90vh', overflowY: 'auto', padding: '20px', boxSizing: 'border-box' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                    <h3 style={{ margin: 0, fontSize: '16.5px', color: '#0f172a' }}>
+                      HO Review &amp; Verification — {reviewingNotif.request_no} ({reviewingNotif.from_unit_name})
+                    </h3>
+                    <button type="button" onClick={() => setReviewingNotif(null)} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }}>
+                      <X size={18} />
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr', gap: '10px', marginBottom: '12px' }}>
+                    <div>
+                      <label style={{ fontSize: '11.5px', fontWeight: 700, color: '#334155' }}>Sheet Title</label>
+                      <input
+                        type="text"
+                        value={reviewNotifTitle}
+                        onChange={(e) => setReviewNotifTitle(e.target.value)}
+                        style={{ width: '100%', padding: '7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', fontSize: '12.5px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '11.5px', fontWeight: 700, color: '#334155' }}>HO / Division Remarks</label>
+                      <input
+                        type="text"
+                        value={reviewNotifDetails}
+                        onChange={(e) => setReviewNotifDetails(e.target.value)}
+                        style={{ width: '100%', padding: '7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', fontSize: '12.5px', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ overflowX: 'auto', border: '1px solid #e2e8f0', borderRadius: '8px', marginBottom: '12px' }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                      <thead>
+                        <tr style={{ background: '#f1f5f9', textAlign: 'left', color: '#334155' }}>
+                          <th style={{ padding: '8px' }}>Worker / Item</th>
+                          <th style={{ padding: '8px' }}>Payout Mode</th>
+                          <th style={{ padding: '8px' }}>Bank A/C / UPI / Note</th>
+                          {reviewingNotif.request_type === 'SALARY' && (
+                            <>
+                              <th style={{ padding: '8px', textAlign: 'right' }}>Gross</th>
+                              <th style={{ padding: '8px', textAlign: 'right' }}>PF</th>
+                              <th style={{ padding: '8px', textAlign: 'right' }}>PT</th>
+                              <th style={{ padding: '8px', textAlign: 'right' }}>ESI</th>
+                            </>
+                          )}
+                          <th style={{ padding: '8px', textAlign: 'right' }}>Net Pay</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {reviewNotifRows.map((row, idx) => {
+                          const gross = Number(row.gross_amount || row.amount || 0);
+                          const net = reviewingNotif.request_type === 'SALARY'
+                            ? Math.max(0, gross - Number(row.pf || 0) - Number(row.pt || 0) - Number(row.esi || 0) - Number(row.other_deductions || 0))
+                            : Number(row.amount || 0);
+                          return (
+                            <tr key={idx} style={{ borderTop: '1px solid #e2e8f0' }}>
+                              <td style={{ padding: '6px 8px', fontWeight: 600 }}>{row.worker_name || row.item_name}</td>
+                              <td style={{ padding: '6px 8px' }}>
+                                <select
+                                  value={row.payout_mode}
+                                  onChange={(e) => {
+                                    const copy = [...reviewNotifRows];
+                                    copy[idx].payout_mode = e.target.value;
+                                    setReviewNotifRows(copy);
+                                  }}
+                                  style={{ padding: '4px 6px', borderRadius: '4px', border: '1px solid #cbd5e1', fontSize: '11.5px', fontWeight: 700 }}
+                                >
+                                  <option value="BANK">Bank Transfer</option>
+                                  <option value="UPI">UPI</option>
+                                  <option value="CASH">Cash</option>
+                                </select>
+                              </td>
+                              <td style={{ padding: '6px 8px' }}>
+                                <input
+                                  type="text"
+                                  placeholder="A/C No., UPI ID or Note"
+                                  value={row.account_details || ''}
+                                  onChange={(e) => {
+                                    const copy = [...reviewNotifRows];
+                                    copy[idx].account_details = e.target.value;
+                                    setReviewNotifRows(copy);
+                                  }}
+                                  style={{ width: '100%', minWidth: '140px', padding: '4px 6px', borderRadius: '4px', border: '1px solid #cbd5e1', fontSize: '11.5px', boxSizing: 'border-box' }}
+                                />
+                              </td>
+                              {reviewingNotif.request_type === 'SALARY' && (
+                                <>
+                                  <td style={{ padding: '6px 8px', textAlign: 'right' }}>{currencySymbol}{gross.toFixed(2)}</td>
+                                  <td style={{ padding: '6px 8px', textAlign: 'right' }}>
+                                    <input
+                                      type="number"
+                                      value={row.pf ?? 0}
+                                      onChange={(e) => {
+                                        const copy = [...reviewNotifRows];
+                                        copy[idx].pf = Number(e.target.value || 0);
+                                        setReviewNotifRows(copy);
+                                      }}
+                                      style={{ width: '62px', padding: '3px 5px', borderRadius: '4px', border: '1px solid #cbd5e1', textAlign: 'right', fontSize: '11.5px' }}
+                                    />
+                                  </td>
+                                  <td style={{ padding: '6px 8px', textAlign: 'right' }}>
+                                    <input
+                                      type="number"
+                                      value={row.pt ?? 0}
+                                      onChange={(e) => {
+                                        const copy = [...reviewNotifRows];
+                                        copy[idx].pt = Number(e.target.value || 0);
+                                        setReviewNotifRows(copy);
+                                      }}
+                                      style={{ width: '56px', padding: '3px 5px', borderRadius: '4px', border: '1px solid #cbd5e1', textAlign: 'right', fontSize: '11.5px' }}
+                                    />
+                                  </td>
+                                  <td style={{ padding: '6px 8px', textAlign: 'right' }}>
+                                    <input
+                                      type="number"
+                                      value={row.esi ?? 0}
+                                      onChange={(e) => {
+                                        const copy = [...reviewNotifRows];
+                                        copy[idx].esi = Number(e.target.value || 0);
+                                        setReviewNotifRows(copy);
+                                      }}
+                                      style={{ width: '56px', padding: '3px 5px', borderRadius: '4px', border: '1px solid #cbd5e1', textAlign: 'right', fontSize: '11.5px' }}
+                                    />
+                                  </td>
+                                </>
+                              )}
+                              <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 700, color: '#15803d' }}>
+                                {currencySymbol}{net.toFixed(2)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', background: '#f8fafc', padding: '10px 12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+                    <div style={{ fontSize: '12px', fontWeight: 700 }}>
+                      <span style={{ color: '#0369a1', marginRight: '12px' }}>
+                        Bank/UPI: {currencySymbol}
+                        {reviewNotifRows.filter((r) => r.payout_mode !== 'CASH').reduce((s, r) => {
+                          const g = Number(r.gross_amount || r.amount || 0);
+                          const n = reviewingNotif.request_type === 'SALARY' ? Math.max(0, g - Number(r.pf || 0) - Number(r.pt || 0) - Number(r.esi || 0) - Number(r.other_deductions || 0)) : g;
+                          return s + n;
+                        }, 0).toFixed(2)}
+                      </span>
+                      <span style={{ color: '#b45309' }}>
+                        Cash: {currencySymbol}
+                        {reviewNotifRows.filter((r) => r.payout_mode === 'CASH').reduce((s, r) => {
+                          const g = Number(r.gross_amount || r.amount || 0);
+                          const n = reviewingNotif.request_type === 'SALARY' ? Math.max(0, g - Number(r.pf || 0) - Number(r.pt || 0) - Number(r.esi || 0) - Number(r.other_deductions || 0)) : g;
+                          return s + n;
+                        }, 0).toFixed(2)}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        disabled={reviewSaving}
+                        onClick={() => void handleSaveNotifReview()}
+                        style={{ padding: '7px 12px', borderRadius: '6px', border: '1px solid #4f46e5', background: '#eef2ff', color: '#3730a3', fontWeight: 700, fontSize: '12px', cursor: 'pointer' }}
+                      >
+                        Save Edits Only
+                      </button>
+                      {(activeUnitId === 'all' || businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO') && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={reviewSaving}
+                            onClick={() => void handleSaveNotifReview('BANK')}
+                            style={{ padding: '7px 12px', borderRadius: '6px', border: 'none', background: '#16a34a', color: '#fff', fontWeight: 700, fontSize: '12px', cursor: 'pointer' }}
+                          >
+                            Save &amp; Approve Bank
+                          </button>
+                          <button
+                            type="button"
+                            disabled={reviewSaving}
+                            onClick={() => void handleSaveNotifReview('CASH')}
+                            style={{ padding: '7px 12px', borderRadius: '6px', border: 'none', background: '#0284c7', color: '#fff', fontWeight: 700, fontSize: '12px', cursor: 'pointer' }}
+                          >
+                            Save &amp; Approve Cash
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -1240,7 +1721,11 @@ function MainERPApp() {
               businessUnits={businessUnits}
               activeUnitId={activeUnitId}
               user={user}
-              onRefreshGlobal={() => { if (activeCompany?.id) void loadData(activeCompany.id); }}
+              bankAccounts={bankAccountsList}
+                onRefreshGlobal={() => {
+                  void fetchLiveNotifications();
+                  if (activeCompany?.id) void loadData(activeCompany.id);
+                }}
             />
           )}
 

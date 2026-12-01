@@ -195,8 +195,10 @@ def auto_create_company_units(sender, instance, created, **kwargs):
 
 class UnitPettyCashTransaction(models.Model):
     TXN_TYPES = (
+        ('BANK_WITHDRAWAL', 'Bank Cash Withdrawal to Division (+)'),
         ('HO_ALLOCATION', 'Head Office Credit Allocation (+)'),
         ('COUNTER_EXPENSE', 'Counter Receipt / Daily Expense (-)'),
+        ('CASH_DEPOSIT', 'Cash Deposit Back to Bank (-)'),
         ('SCRAP_INCOME', 'Scrap / Waste Cash Received (+)'),
     )
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='petty_cash_txns')

@@ -1,9 +1,9 @@
 from accounts.views import MakerCheckerApprovalAPIView
 from django.urls import path
 from . import views
-from .unit_ops_views import UnitPettyCashAPIView, DepartmentRequestListCreateAPIView, DepartmentRequestResolveAPIView
+from .unit_ops_views import UnitPettyCashAPIView, UnitWorkerDirectoryAPIView, DepartmentRequestListCreateAPIView, DepartmentRequestDetailAPIView, DepartmentRequestResolveAPIView
 from .capital_banking_views import BankAccountListCreateAPIView, PartnerListCreateAPIView, PartnerTransactionAPIView, LoanListCreateAPIView, LoanRepayAPIView, BankTransferAPIView, FixedAssetPurchaseAPIView
-from .unit_ops_views import UnitPettyCashAPIView, DepartmentRequestListCreateAPIView, DepartmentRequestResolveAPIView
+from .unit_ops_views import UnitPettyCashAPIView, UnitWorkerDirectoryAPIView, DepartmentRequestListCreateAPIView, DepartmentRequestDetailAPIView, DepartmentRequestResolveAPIView
 
 urlpatterns = [
     path('bank-accounts/', BankAccountListCreateAPIView.as_view(), name='bank-accounts'),
@@ -26,7 +26,9 @@ urlpatterns = [
     # Exact routes called by Frontend
     path('units/', views.BusinessUnitListCreateAPIView.as_view(), name='business-units'),
     path('petty-cash/', UnitPettyCashAPIView.as_view(), name='unit-petty-cash'),
+    path('unit-workers/', UnitWorkerDirectoryAPIView.as_view(), name='unit-workers'),
     path('requests/', DepartmentRequestListCreateAPIView.as_view(), name='dept-requests'),
+    path('requests/<int:pk>/', DepartmentRequestDetailAPIView.as_view(), name='dept-request-detail'),
     path('requests/<int:pk>/resolve/', DepartmentRequestResolveAPIView.as_view(), name='dept-request-resolve'),
     path('company-branding/', views.CompanyBrandingAPIView.as_view(), name='company-branding'),
     path('manage/company/list/', views.AccountsCompanyListView.as_view(), name='manage-company-list'),

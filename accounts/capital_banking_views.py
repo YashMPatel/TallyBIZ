@@ -11,7 +11,7 @@ from .models import (
     Company, BusinessUnit, ensure_default_units, GLEntry,
     CompanyBankAccount, CompanyPartner, CompanyLoan
 )
-from .views import get_active_company
+from .views import get_active_company, resolve_active_unit
 
 
 class BankAccountListCreateAPIView(APIView):
@@ -20,7 +20,10 @@ class BankAccountListCreateAPIView(APIView):
         comp = get_active_company(request)
         if not comp:
             return Response([])
+        u = resolve_active_unit(request, comp)
         accounts = CompanyBankAccount.objects.filter(company=comp, is_active=True).select_related('unit')
+        if u and u.unit_type != 'HO':
+            accounts = accounts.filter(unit=u)
         rows = []
         for acc in accounts:
             dr = GLEntry.objects.filter(company=comp, is_cancelled=False, account=acc.ledger_name).aggregate(s=Sum('debit'))['s'] or Decimal('0.00')
