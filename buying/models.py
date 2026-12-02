@@ -14,8 +14,8 @@ class Supplier(models.Model):
         related_name='suppliers'
     )
     supplier_name = models.CharField(max_length=150)
-    supplier_type = models.CharField(max_length=50, default='Company')
-    gst_category = models.CharField(max_length=50, default='Registered Regular')
+    supplier_type = models.CharField(max_length=255, default='Company')
+    gst_category = models.CharField(max_length=255, default='Registered Regular')
     gstin = models.CharField(max_length=15, blank=True, null=True)
     email = models.EmailField(blank=True, null=True)
     mobile_no = models.CharField(max_length=20, blank=True, null=True)
@@ -37,7 +37,7 @@ class PurchaseInvoice(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, null=True, blank=True, related_name='purchase_invoices')
     unit = models.ForeignKey('accounts.BusinessUnit', on_delete=models.SET_NULL, null=True, blank=True, related_name='purchase_invoices')
     supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, null=True, blank=True, related_name='bills')
-    bill_number = models.CharField(max_length=50)
+    bill_number = models.CharField(max_length=255)
     supplier_name = models.CharField(max_length=150)
     posting_date = models.DateField()
     due_date = models.DateField(null=True, blank=True)
@@ -75,7 +75,7 @@ class DebitNote(models.Model):
         ('Rejected', 'Rejected'),
     )
     company = models.ForeignKey(Company, on_delete=models.CASCADE, null=True, blank=True, related_name='debit_notes')
-    debit_note_number = models.CharField(max_length=50)
+    debit_note_number = models.CharField(max_length=255)
     supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, null=True, blank=True, related_name='debit_notes')
     supplier_name = models.CharField(max_length=150)
     purchase_invoice = models.ForeignKey(PurchaseInvoice, on_delete=models.SET_NULL, null=True, blank=True, related_name='debit_notes')

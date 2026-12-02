@@ -14,8 +14,8 @@ class Customer(models.Model):
         related_name='customers'
     )
     customer_name = models.CharField(max_length=150)
-    customer_type = models.CharField(max_length=50, default='Individual')
-    gst_category = models.CharField(max_length=50, default='Unregistered')
+    customer_type = models.CharField(max_length=255, default='Individual')
+    gst_category = models.CharField(max_length=255, default='Unregistered')
     gstin = models.CharField(max_length=15, blank=True, null=True)
     email = models.EmailField(blank=True, null=True)
     mobile_no = models.CharField(max_length=20, blank=True, null=True)
@@ -39,7 +39,7 @@ class SalesInvoice(models.Model):
     INVOICE_TYPE_CHOICES = [('SALES', 'Sales Invoice'), ('JOB_WORK', 'Job Work Invoice')]
     invoice_type = models.CharField(max_length=20, choices=INVOICE_TYPE_CHOICES, default='SALES')
     party_challan_no = models.CharField(max_length=80, blank=True, default='')
-    invoice_number = models.CharField(max_length=50)
+    invoice_number = models.CharField(max_length=255)
     customer_name = models.CharField(max_length=150)
     posting_date = models.DateField()
     due_date = models.DateField(null=True, blank=True)
@@ -64,7 +64,7 @@ class SalesInvoiceItem(models.Model):
     hsn_code = models.CharField(max_length=20, blank=True, default='')
     description = models.CharField(max_length=255, blank=True, null=True)
     quantity = models.DecimalField(max_digits=12, decimal_places=2)
-    billed_unit = models.CharField(max_length=50, blank=True, default='')
+    billed_unit = models.CharField(max_length=255, blank=True, default='')
     billed_qty = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     rate = models.DecimalField(max_digits=12, decimal_places=2)
     discount_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('0.00'))
@@ -80,7 +80,7 @@ class CreditNote(models.Model):
         ('Rejected', 'Rejected'),
     )
     company = models.ForeignKey(Company, on_delete=models.CASCADE, null=True, blank=True, related_name='credit_notes')
-    credit_note_number = models.CharField(max_length=50)
+    credit_note_number = models.CharField(max_length=255)
     customer = models.ForeignKey(Customer, on_delete=models.PROTECT, null=True, blank=True, related_name='credit_notes')
     customer_name = models.CharField(max_length=150)
     sales_invoice = models.ForeignKey(SalesInvoice, on_delete=models.SET_NULL, null=True, blank=True, related_name='credit_notes')

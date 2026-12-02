@@ -21,7 +21,7 @@ class Company(models.Model):
     pincode = models.CharField(max_length=20, blank=True, null=True)     # Postal Code / ZIP Code
     
     # Regional Tax ID (GSTIN in India, BN/HST in Canada, EIN in US, VAT in UK)
-    tax_id = models.CharField(max_length=50, blank=True, null=True)      # Global Tax ID
+    tax_id = models.CharField(max_length=255, blank=True, null=True)      # Global Tax ID
     gstin = models.CharField(max_length=20, blank=True, null=True)       # Backward compatible
     pan = models.CharField(max_length=20, blank=True, null=True)
     
@@ -30,7 +30,7 @@ class Company(models.Model):
     phone = models.CharField(max_length=30, blank=True, null=True)
     bank_name = models.CharField(max_length=100, blank=True, null=True)
     bank_branch = models.CharField(max_length=100, blank=True, null=True)
-    bank_account_no = models.CharField(max_length=50, blank=True, null=True)
+    bank_account_no = models.CharField(max_length=255, blank=True, null=True)
     bank_ifsc = models.CharField(max_length=30, blank=True, null=True)   # IFSC / Routing / SWIFT
     
     is_active = models.BooleanField(default=True)

@@ -2,7 +2,7 @@ from django.db import models
 
 class BillOfMaterial(models.Model):
     company = models.ForeignKey('accounts.Company', on_delete=models.CASCADE, related_name='boms')
-    bom_code = models.CharField(max_length=50)
+    bom_code = models.CharField(max_length=255)
     name = models.CharField(max_length=150)
     finished_item = models.ForeignKey('stock.Item', on_delete=models.CASCADE, related_name='finished_boms')
     output_qty = models.DecimalField(max_digits=12, decimal_places=2, default=1.00)
@@ -34,7 +34,7 @@ class ProductionOrder(models.Model):
     party_challan_no = models.CharField(max_length=80, blank=True, default='')
     company = models.ForeignKey('accounts.Company', on_delete=models.CASCADE, related_name='production_orders')
     unit = models.ForeignKey('accounts.BusinessUnit', on_delete=models.SET_NULL, null=True, blank=True, related_name='production_orders')
-    voucher_no = models.CharField(max_length=50)
+    voucher_no = models.CharField(max_length=255)
     posting_date = models.DateField()
     bom = models.ForeignKey(BillOfMaterial, on_delete=models.PROTECT, related_name='production_orders')
     finished_item = models.ForeignKey('stock.Item', on_delete=models.PROTECT, related_name='produced_orders')
@@ -78,7 +78,7 @@ class ProductionSalesRequest(models.Model):
     company = models.ForeignKey('accounts.Company', on_delete=models.CASCADE, related_name='prod_sales_requests')
     from_unit = models.ForeignKey('accounts.BusinessUnit', on_delete=models.SET_NULL, null=True, blank=True, related_name='sent_prod_requests')
     mfg_unit = models.ForeignKey('accounts.BusinessUnit', on_delete=models.CASCADE, related_name='received_prod_requests')
-    request_no = models.CharField(max_length=50)
+    request_no = models.CharField(max_length=255)
     posting_date = models.DateField()
     customer_name = models.CharField(max_length=150, blank=True, default='')
     sales_ref = models.CharField(max_length=80, blank=True, default='')

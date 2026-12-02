@@ -1607,6 +1607,8 @@ class DatabaseRestoreAPIView(APIView):
                                 else:
                                     kwargs[f"{fname}_id"] = resolve_fk_raw(rel_m, val)
                             else:
+                                if isinstance(val, str) and getattr(f, "max_length", None) and len(val) > f.max_length:
+                                    val = val[:f.max_length]
                                 kwargs[fname] = val
 
                         # Remap PaymentInvoiceAllocation.invoice_id integer pointer

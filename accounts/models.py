@@ -4,10 +4,10 @@ from django.contrib.auth.models import User
 
 class Company(models.Model):
     name = models.CharField(max_length=255)
-    tax_id = models.CharField(max_length=50, blank=True)
+    tax_id = models.CharField(max_length=255, blank=True)
     address = models.TextField(blank=True)
 
-    gstin = models.CharField(max_length=50, blank=True, null=True)
+    gstin = models.CharField(max_length=255, blank=True, null=True)
     state = models.CharField(max_length=100, blank=True, null=True)
     bank_details = models.TextField(blank=True, null=True)
     country = models.CharField(max_length=100, default='India')
@@ -22,7 +22,7 @@ class Company(models.Model):
     parent_company = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='linked_divisions')
     tagline = models.CharField(max_length=255, blank=True, default='')
     contact_person = models.CharField(max_length=120, blank=True, default='')
-    phone = models.CharField(max_length=50, blank=True, default='')
+    phone = models.CharField(max_length=255, blank=True, default='')
     email = models.CharField(max_length=120, blank=True, default='')
     pan = models.CharField(max_length=30, blank=True, default='')
     upi_id = models.CharField(max_length=100, blank=True, default='')
@@ -99,12 +99,12 @@ class UserProfile(models.Model):
 class PaymentEntry(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, null=True, blank=True, related_name='payments')
     unit = models.ForeignKey(BusinessUnit, on_delete=models.SET_NULL, null=True, blank=True, related_name='payments')
-    voucher_no = models.CharField(max_length=50)
+    voucher_no = models.CharField(max_length=255)
     posting_date = models.DateField()
     payment_type = models.CharField(max_length=20)
     party_type = models.CharField(max_length=20)
     party_name = models.CharField(max_length=150)
-    mode_of_payment = models.CharField(max_length=50)
+    mode_of_payment = models.CharField(max_length=255)
     paid_amount = models.DecimalField(max_digits=12, decimal_places=2)
     reference_no = models.CharField(max_length=100, blank=True, null=True)
     remarks = models.TextField(blank=True, null=True)
@@ -114,9 +114,9 @@ class PaymentEntry(models.Model):
 
 
 class JournalEntry(models.Model):
-    voucher_no = models.CharField(max_length=50)
+    voucher_no = models.CharField(max_length=255)
     posting_date = models.DateField()
-    voucher_type = models.CharField(max_length=50, default='Journal Entry')
+    voucher_type = models.CharField(max_length=255, default='Journal Entry')
     narration = models.TextField(blank=True, null=True)
     total_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
 
@@ -127,7 +127,7 @@ class JournalEntry(models.Model):
 class JournalEntryLine(models.Model):
     parent = models.ForeignKey(JournalEntry, on_delete=models.CASCADE, related_name='lines')
     account = models.CharField(max_length=100)
-    party_type = models.CharField(max_length=50, null=True, blank=True)
+    party_type = models.CharField(max_length=255, null=True, blank=True)
     party_name = models.CharField(max_length=150, null=True, blank=True)
     debit = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
     credit = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
@@ -138,10 +138,10 @@ class GLEntry(models.Model):
     unit = models.ForeignKey(BusinessUnit, on_delete=models.SET_NULL, null=True, blank=True, related_name='gl_entries')
     posting_date = models.DateField()
     account = models.CharField(max_length=100)
-    party_type = models.CharField(max_length=50, null=True, blank=True)
+    party_type = models.CharField(max_length=255, null=True, blank=True)
     party = models.CharField(max_length=150, null=True, blank=True)
-    voucher_type = models.CharField(max_length=50)
-    voucher_no = models.CharField(max_length=50)
+    voucher_type = models.CharField(max_length=255)
+    voucher_no = models.CharField(max_length=255)
     against = models.CharField(max_length=100, null=True, blank=True)
     debit = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
     credit = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
@@ -154,9 +154,9 @@ class GLEntry(models.Model):
 
 class PaymentInvoiceAllocation(models.Model):
     payment = models.ForeignKey(PaymentEntry, on_delete=models.CASCADE, related_name='allocations')
-    invoice_type = models.CharField(max_length=50)
+    invoice_type = models.CharField(max_length=255)
     invoice_id = models.IntegerField()
-    invoice_number = models.CharField(max_length=50)
+    invoice_number = models.CharField(max_length=255)
     allocated_amount = models.DecimalField(max_digits=12, decimal_places=2)
 
     def __str__(self):
@@ -164,7 +164,7 @@ class PaymentInvoiceAllocation(models.Model):
 
 
 class AuthorizationRule(models.Model):
-    document_type = models.CharField(max_length=50)
+    document_type = models.CharField(max_length=255)
     approver_role = models.CharField(max_length=20, default='MANAGER')
     min_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
 
@@ -203,7 +203,7 @@ class UnitPettyCashTransaction(models.Model):
     )
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='petty_cash_txns')
     unit = models.ForeignKey(BusinessUnit, on_delete=models.CASCADE, related_name='petty_cash_txns')
-    voucher_no = models.CharField(max_length=50)
+    voucher_no = models.CharField(max_length=255)
     posting_date = models.DateField()
     txn_type = models.CharField(max_length=30, choices=TXN_TYPES)
     party_or_payee = models.CharField(max_length=150, blank=True, default='')
@@ -237,7 +237,7 @@ class DepartmentRequest(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='dept_requests')
     from_unit = models.ForeignKey(BusinessUnit, on_delete=models.CASCADE, related_name='outgoing_requests')
     to_unit = models.ForeignKey(BusinessUnit, on_delete=models.SET_NULL, null=True, blank=True, related_name='incoming_requests')
-    request_no = models.CharField(max_length=50)
+    request_no = models.CharField(max_length=255)
     posting_date = models.DateField()
     request_type = models.CharField(max_length=30, choices=REQ_TYPES)
     title = models.CharField(max_length=200)
@@ -295,7 +295,7 @@ class CompanyPartner(models.Model):
     asset_contribution = models.DecimalField(max_digits=14, decimal_places=2, default=0.00)
     asset_description = models.CharField(max_length=255, blank=True, default='')
     drawings_withdrawn = models.DecimalField(max_digits=14, decimal_places=2, default=0.00)
-    phone = models.CharField(max_length=40, blank=True, default='')
+    phone = models.CharField(max_length=255, blank=True, default='')
     notes = models.TextField(blank=True, default='')
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -315,7 +315,7 @@ class CompanyLoan(models.Model):
     )
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='loans')
     bank_account = models.ForeignKey(CompanyBankAccount, on_delete=models.SET_NULL, null=True, blank=True, related_name='loans')
-    loan_code = models.CharField(max_length=50)
+    loan_code = models.CharField(max_length=255)
     lender_name = models.CharField(max_length=150)
     loan_type = models.CharField(max_length=30, choices=LOAN_TYPES, default='PRIVATE_UDHARI')
     start_date = models.DateField()
