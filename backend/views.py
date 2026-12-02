@@ -118,8 +118,16 @@ class RBACUserManagementView(APIView):
                 'first_name': u.first_name or u.username,
                 'last_name': u.last_name or '',
             }
+            from core_org.models import OrgUserProfile as OrgProf
+            org_p = OrgProf.objects.filter(user=u).first()
+            raw_cp = getattr(p, 'custom_permissions', None)
+            pending_prof = raw_cp.get('pending_profile') if isinstance(raw_cp, dict) else None
             users_list.append({
                 'id': p.id,
+                'phone': (org_p.phone if org_p else '') or getattr(p, 'phone_number', '') or '',
+                'gender': (org_p.gender if org_p else 'OTHER') or 'OTHER',
+                'address': (org_p.address if org_p else '') or '',
+                'pending_profile': pending_prof,
                 'profile_id': p.id,
                 'user_id': u.id,
                 'user': user_obj,
@@ -185,6 +193,41 @@ class RBACUserManagementView(APIView):
             profile.user.is_active = True
             profile.user.save()
             return Response({'message': f'User {profile.user.username} updated successfully!'}, status=status.HTTP_200_OK)
+
+        if action == 'profile-approve' or data.get('action') == 'profile_approve':
+            from core_org.models import OrgUserProfile as OrgProf
+            raw_cp = profile.custom_permissions if isinstance(profile.custom_permissions, dict) else {'allowed': profile.custom_permissions or [], 'revoked': []}
+            pend = raw_cp.pop('pending_profile', None)
+            if pend:
+                u = profile.user
+                u.first_name = pend.get('first_name', u.first_name)
+                u.last_name = pend.get('last_name', u.last_name)
+                if 'email' in pend:
+                    u.email = pend.get('email', u.email)
+                u.save()
+                org_p, _ = OrgProf.objects.get_or_create(user=u)
+                org_p.phone = pend.get('phone', org_p.phone)
+                org_p.gender = pend.get('gender', org_p.gender)
+                org_p.address = pend.get('address', org_p.address)
+                org_p.save()
+                profile.custom_permissions = raw_cp
+                profile.save()
+            return Response({'message': f'Profile update approved for {profile.user.username}!'}, status=status.HTTP_200_OK)
+
+        if action == 'profile-reject' or data.get('action') == 'profile_reject':
+            raw_cp = profile.custom_permissions if isinstance(profile.custom_permissions, dict) else {'allowed': profile.custom_permissions or [], 'revoked': []}
+            raw_cp.pop('pending_profile', None)
+            profile.custom_permissions = raw_cp
+            profile.save()
+            return Response({'message': f'Profile update rejected for {profile.user.username}.'}, status=status.HTTP_200_OK)
+
+        if action == 'reset-password' or data.get('action') == 'reset_password':
+            new_pw = str(data.get('new_password') or '').strip()
+            if len(new_pw) < 4:
+                return Response({'error': 'Temporary password must be at least 4 characters.'}, status=status.HTTP_400_BAD_REQUEST)
+            profile.user.set_password(new_pw)
+            profile.user.save()
+            return Response({'message': f'Temporary password updated for {profile.user.username}!'}, status=status.HTTP_200_OK)
 
         if action in ['reject', 'delete'] or data.get('action') == 'reject':
             u = profile.user
@@ -287,3 +330,58 @@ class RBACInviteLinkView(APIView):
             'role': role,
             'expires_in_days': 7,
         }, status=status.HTTP_200_OK)
+
+
+class RBACCreateStaffView(APIView):
+    permission_classes = [IsCompanyAdmin]
+
+    def post(self, request, *args, **kwargs):
+        from backend.permissions import jwt_user
+        from core_org.models import OrgUserProfile as OrgProf, UserCompanyAccess, Company as OrgCompany
+        req_user = jwt_user(request)
+        data = request.data or {}
+
+        username = str(data.get('username') or '').strip()
+        temp_password = str(data.get('password') or '').strip()
+        first_name = str(data.get('first_name') or '').strip()
+        last_name = str(data.get('last_name') or '').strip()
+        email = str(data.get('email') or '').strip()
+        phone = str(data.get('phone') or '').strip()
+        role = str(data.get('role') or 'Sales User').strip()
+
+        if not username:
+            return Response({'error': 'Fixed User ID (Username) is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        if len(temp_password) < 4:
+            return Response({'error': 'Temporary password must be at least 4 characters.'}, status=status.HTTP_400_BAD_REQUEST)
+        if User.objects.filter(username__iexact=username).exists():
+            return Response({'error': f'User ID "{username}" already exists.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        target_company = None
+        if req_user and not req_user.is_superuser:
+            admin_prof = UserProfile.objects.filter(user=req_user).first()
+            target_company = admin_prof.company if admin_prof else None
+        else:
+            cid = data.get('company_id')
+            if cid and str(cid).isdigit():
+                target_company = Company.objects.filter(id=int(cid)).first()
+            if not target_company and req_user:
+                admin_prof = UserProfile.objects.filter(user=req_user).first()
+                target_company = admin_prof.company if admin_prof else Company.objects.first()
+
+        if not target_company:
+            return Response({'error': 'Admin company not found.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        new_user = User.objects.create_user(
+            username=username, email=email, password=temp_password,
+            first_name=first_name or username, last_name=last_name, is_active=True,
+        )
+        UserProfile.objects.update_or_create(
+            user=new_user,
+            defaults={'role': role, 'company': target_company, 'is_approved': True, 'custom_permissions': {'allowed': [], 'revoked': []}}
+        )
+        org_comp = OrgCompany.objects.filter(id=target_company.id).first() or OrgCompany.objects.filter(name=target_company.name).first()
+        OrgProf.objects.update_or_create(user=new_user, defaults={'phone': phone, 'is_approved': True, 'active_company': org_comp})
+        if org_comp:
+            UserCompanyAccess.objects.get_or_create(user=new_user, company=org_comp, defaults={'role': role.upper().replace(' ', '_')})
+
+        return Response({'message': f'Sub-user "{username}" created!', 'username': new_user.username, 'company_name': target_company.name}, status=status.HTTP_201_CREATED)

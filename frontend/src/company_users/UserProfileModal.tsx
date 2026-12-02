@@ -245,6 +245,12 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
         }),
       });
       if (res.ok) {
+        const resData = await res.json().catch(() => ({}));
+        if (resData.pending_approval) {
+          alert(resData.message || 'Profile changes submitted for Admin approval.');
+          onClose();
+          return;
+        }
         try {
           const rbacRaw = localStorage.getItem('rbac_user');
           if (rbacRaw) {

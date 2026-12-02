@@ -114,6 +114,25 @@ def user_profile(request):
         return Response(data)
 
     elif request.method == 'PUT':
+        acc = getattr(user, 'profile', None)
+        role_upper = str((acc and acc.role) or '').strip().upper()
+        is_admin_user = bool(user.is_superuser or user.is_staff or role_upper in ('ADMIN', 'SUPERADMIN'))
+        if not is_admin_user and acc is not None:
+            raw_cp = acc.custom_permissions if isinstance(acc.custom_permissions, dict) else {'allowed': acc.custom_permissions or [], 'revoked': []}
+            raw_cp['pending_profile'] = {
+                'first_name': request.data.get('first_name', user.first_name),
+                'last_name': request.data.get('last_name', user.last_name),
+                'email': request.data.get('email', user.email),
+                'phone': request.data.get('phone', profile.phone),
+                'gender': request.data.get('gender', profile.gender),
+                'address': request.data.get('address', profile.address),
+            }
+            acc.custom_permissions = raw_cp
+            acc.save()
+            serializer = UserDetailSerializer(user)
+            data = dict(serializer.data)
+            data.update({'phone': profile.phone or '', 'gender': profile.gender or 'OTHER', 'address': profile.address or '', 'pending_approval': True, 'message': 'Profile changes submitted for Admin approval.'})
+            return Response(data)
         user.first_name = request.data.get('first_name', user.first_name)
         user.last_name = request.data.get('last_name', user.last_name)
         if 'email' in request.data:

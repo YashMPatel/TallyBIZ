@@ -1,3 +1,4 @@
+from backend.views import RBACCreateStaffView
 from backend.views import CompanyListView
 from backend.views import RBACUserManagementView, RBACInviteLinkView
 from django.urls import re_path
@@ -10,6 +11,7 @@ from django.urls import path, include
 urlpatterns = [
     path('api/accounts/companies/', CompanyListView.as_view()),
     path('api/accounts/users/invite-link/', RBACInviteLinkView.as_view()),
+    path('api/accounts/users/create-staff/', RBACCreateStaffView.as_view()),
     path('api/accounts/users/pending/', RBACUserManagementView.as_view()),
     path('api/accounts/users/<int:pk>/approve/', RBACUserManagementView.as_view()),
     path('api/accounts/users/<int:pk>/reject/', RBACUserManagementView.as_view()),

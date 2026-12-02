@@ -1,11 +1,23 @@
 import React, { useState, useEffect } from 'react';
 import { API_BASE } from '../utils/erpHelpers';
 
+interface PendingProfileChange {
+  first_name?: string;
+  last_name?: string;
+  email?: string;
+  phone?: string;
+  gender?: string;
+  address?: string;
+}
+
 interface PendingUser {
   id: number;
   user_id: number;
   username: string;
   email: string;
+  phone?: string;
+  gender?: string;
+  address?: string;
   first_name: string;
   last_name: string;
   role: string;
@@ -13,8 +25,11 @@ interface PendingUser {
   company_name?: string;
   date_joined?: string;
   is_approved?: boolean;
-  custom_permissions?: string[] | { allowed?: string[]; revoked?: string[] };
+  pending_profile?: PendingProfileChange | null;
+  custom_permissions?: string[] | { allowed?: string[]; revoked?: string[]; pending_profile?: PendingProfileChange };
 }
+
+const makeTempPassword = () => `TB@${Math.floor(1000 + Math.random() * 9000)}`;
 
 interface Company {
   id: number;
@@ -30,11 +45,19 @@ export const UserManagementTab: React.FC = () => {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [customPermsMap, setCustomPermsMap] = useState<Record<number, { allowed: string[]; revoked: string[] }>>({});
   const [expandedUserId, setExpandedUserId] = useState<number | null>(null);
-  const [inviteUsername, setInviteUsername] = useState('');
-  const [inviteFullName, setInviteFullName] = useState('');
-  const [inviteRole, setInviteRole] = useState('Sales User');
-  const [generatedInviteUrl, setGeneratedInviteUrl] = useState('');
-  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const [staffUsername, setStaffUsername] = useState('');
+  const [staffFullName, setStaffFullName] = useState('');
+  const [staffPhone, setStaffPhone] = useState('');
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffRole, setStaffRole] = useState('Sales User');
+  const [staffTempPassword, setStaffTempPassword] = useState(() => makeTempPassword());
+  const [creatingStaff, setCreatingStaff] = useState(false);
+  const [createdCredsText, setCreatedCredsText] = useState('');
+
+  const authHeaders = () => {
+    const token = localStorage.getItem('access_token');
+    return { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+  };
 
   const ALL_MODULES = [
     { key: 'approvals', label: 'Approvals Hub', salesDefault: false, mgrDefault: true, adminOnly: false },
@@ -99,7 +122,7 @@ export const UserManagementTab: React.FC = () => {
     setLoading(true);
     try {
       const activeComp = localStorage.getItem('active_company_id') || '';
-      const res = await fetch(`${API_BASE}/accounts/users/pending/?include_all=1&company_id=${activeComp}`);
+      const res = await fetch(`${API_BASE}/accounts/users/pending/?include_all=1&company_id=${activeComp}`, { headers: authHeaders() });
       if (res.ok) {
         const data = await res.json();
         const list = Array.isArray(data) ? data : (data.users || data.results || []);
@@ -146,6 +169,76 @@ export const UserManagementTab: React.FC = () => {
     fetchPendingUsers();
     fetchCompanies();
   }, []);
+
+  const handleCreateSubUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!staffUsername.trim()) return alert('Fixed User ID is required.');
+    setCreatingStaff(true);
+    try {
+      const activeCompId = localStorage.getItem('active_company_id') || (companies[0] ? String(companies[0].id) : '');
+      const parts = staffFullName.trim().split(/\s+/);
+      const res = await fetch(`${API_BASE}/accounts/users/create-staff/`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          company_id: activeCompId,
+          username: staffUsername.trim(),
+          password: staffTempPassword.trim(),
+          first_name: parts[0] || staffUsername.trim(),
+          last_name: parts.slice(1).join(' '),
+          phone: staffPhone.trim(),
+          email: staffEmail.trim(),
+          role: staffRole,
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'Failed to create sub-user');
+      const shareText = `TallyBIZ Login (${d.company_name})\nURL: ${window.location.origin}/\nUser ID (Fixed): ${d.username}\nTemp Password: ${staffTempPassword.trim()}`;
+      setCreatedCredsText(shareText);
+      if (navigator.clipboard) await navigator.clipboard.writeText(shareText).catch(() => {});
+      setSuccessMsg(`Sub-user "${d.username}" created & login details copied!`);
+      setTimeout(() => setSuccessMsg(null), 5000);
+      setStaffUsername('');
+      setStaffFullName('');
+      setStaffPhone('');
+      setStaffEmail('');
+      setStaffTempPassword(makeTempPassword());
+      fetchPendingUsers();
+    } catch (err: any) {
+      alert(err.message || 'Could not create sub-user');
+    } finally {
+      setCreatingStaff(false);
+    }
+  };
+
+  const handleProfileApproval = async (user: PendingUser, decision: 'profile_approve' | 'profile_reject') => {
+    const res = await fetch(`${API_BASE}/accounts/users/${user.id}/`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ action: decision }),
+    });
+    if (res.ok) {
+      setSuccessMsg(decision === 'profile_approve' ? `Approved profile update for @${user.username}` : `Rejected profile update for @${user.username}`);
+      setTimeout(() => setSuccessMsg(null), 4000);
+      fetchPendingUsers();
+    }
+  };
+
+  const handleResetPassword = async (user: PendingUser) => {
+    const newPw = window.prompt(`New Temporary Password for @${user.username}:`, makeTempPassword());
+    if (!newPw || newPw.trim().length < 4) return;
+    const res = await fetch(`${API_BASE}/accounts/users/${user.id}/`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ action: 'reset_password', new_password: newPw.trim() }),
+    });
+    if (res.ok) {
+      const shareText = `TallyBIZ Password Reset\nURL: ${window.location.origin}/\nUser ID: ${user.username}\nTemp Password: ${newPw.trim()}`;
+      if (navigator.clipboard) await navigator.clipboard.writeText(shareText).catch(() => {});
+      setSuccessMsg(`Temp password set for @${user.username} & copied!`);
+      setTimeout(() => setSuccessMsg(null), 5000);
+    }
+  };
 
   const handleApprove = async (user: PendingUser) => {
     const role = selectedRoles[user.id] || user.role || 'Sales User';
@@ -228,143 +321,67 @@ export const UserManagementTab: React.FC = () => {
         </button>
       </div>
 
-      {/* Staff Invite Link Generator (Only invited users enter your approval queue) */}
-      <div style={{
-        backgroundColor: '#ffffff',
-        border: '1px solid #bae6fd',
-        borderRadius: '10px',
-        padding: '16px 20px',
-        boxShadow: '0 1px 3px rgba(0,0,0,0.03)',
-      }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
-          <div>
-            <div style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
-              🔗 Generate Staff Invite Link (For Your Company Only)
-            </div>
-            <div style={{ fontSize: '12px', color: '#64748b' }}>
-              Share this link with your staff. Only users who sign up via this link will appear in your Pending Approval queue below.
-            </div>
-          </div>
+      {/* Direct Sub-User Creation (Fixed ID + Temporary Password) */}
+      <form onSubmit={handleCreateSubUser} style={{ backgroundColor: '#ffffff', border: '1px solid #bae6fd', borderRadius: '10px', padding: '16px 20px' }}>
+        <div style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', marginBottom: '4px' }}>
+          ➕ Create Sub-User (Fixed ID &amp; Temporary Password)
         </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 0.9fr auto', gap: '10px', alignItems: 'end' }}>
+        <div style={{ fontSize: '12px', color: '#64748b', marginBottom: '12px' }}>
+          Login URL stays <strong>{window.location.origin}/</strong>. Sub-user ID is permanently fixed; profile updates require your approval.
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '10px', alignItems: 'end' }}>
           <div>
-            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>
-              Lock Username (Optional)
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. revati (or leave blank)"
-              value={inviteUsername}
-              onChange={(e) => setInviteUsername(e.target.value)}
-              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', boxSizing: 'border-box' }}
-            />
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#0369a1', marginBottom: '4px' }}>Fixed User ID *</label>
+            <input type="text" required placeholder="HO-Ratan / Sales-Rohit" value={staffUsername} onChange={(e) => setStaffUsername(e.target.value)}
+              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #7dd3fc', background: '#f0f9ff', fontSize: '12px', fontWeight: 600, boxSizing: 'border-box' }} />
           </div>
           <div>
-            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>
-              Staff Full Name (Optional)
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. Revati Ben"
-              value={inviteFullName}
-              onChange={(e) => setInviteFullName(e.target.value)}
-              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', boxSizing: 'border-box' }}
-            />
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>Staff Full Name</label>
+            <input type="text" placeholder="Rohit Patel" value={staffFullName} onChange={(e) => setStaffFullName(e.target.value)}
+              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', boxSizing: 'border-box' }} />
           </div>
           <div>
-            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>
-              Default Role
-            </label>
-            <select
-              value={inviteRole}
-              onChange={(e) => setInviteRole(e.target.value)}
-              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', background: '#fff' }}
-            >
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>Phone Number</label>
+            <input type="text" placeholder="9876543210" value={staffPhone} onChange={(e) => setStaffPhone(e.target.value)}
+              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', boxSizing: 'border-box' }} />
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>Email ID</label>
+            <input type="email" placeholder="rohit@company.com" value={staffEmail} onChange={(e) => setStaffEmail(e.target.value)}
+              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', boxSizing: 'border-box' }} />
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>Role</label>
+            <select value={staffRole} onChange={(e) => setStaffRole(e.target.value)}
+              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', background: '#fff' }}>
               <option value="Sales User">Sales User</option>
               <option value="Manager">Manager</option>
+              <option value="Staff">Staff</option>
               <option value="ADMIN">Admin</option>
             </select>
           </div>
-          <button
-            type="button"
-            disabled={generatingInvite}
-            onClick={async () => {
-              setGeneratingInvite(true);
-              try {
-                const token = localStorage.getItem('access_token');
-                const activeCompId = localStorage.getItem('active_company_id') || (companies[0] ? String(companies[0].id) : '');
-                const parts = inviteFullName.trim().split(/\s+/);
-                const first_name = parts[0] || '';
-                const last_name = parts.slice(1).join(' ');
-                const res = await fetch(`${API_BASE}/accounts/users/invite-link/`, {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                  },
-                  body: JSON.stringify({
-                    company_id: activeCompId,
-                    username: inviteUsername.trim(),
-                    first_name,
-                    last_name,
-                    role: inviteRole,
-                  }),
-                });
-                const d = await res.json();
-                if (!res.ok) throw new Error(d.error || 'Failed to generate invite link');
-                const url = `${window.location.origin}/?invite=${encodeURIComponent(d.token)}`;
-                setGeneratedInviteUrl(url);
-                if (navigator.clipboard) {
-                  await navigator.clipboard.writeText(url).catch(() => {});
-                }
-                setSuccessMsg(`Invite link generated & copied for ${d.company_name}!`);
-                setTimeout(() => setSuccessMsg(null), 4000);
-              } catch (err: any) {
-                alert(err.message || 'Could not generate invite link');
-              } finally {
-                setGeneratingInvite(false);
-              }
-            }}
-            style={{
-              padding: '8px 14px',
-              borderRadius: '6px',
-              border: 'none',
-              backgroundColor: '#0284c7',
-              color: '#fff',
-              fontSize: '12px',
-              fontWeight: 700,
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {generatingInvite ? 'Generating...' : 'Generate & Copy Link'}
+          <div>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>Temp Password *</label>
+            <div style={{ display: 'flex', gap: '4px' }}>
+              <input type="text" required value={staffTempPassword} onChange={(e) => setStaffTempPassword(e.target.value)}
+                style={{ width: '100%', padding: '7px 8px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', fontFamily: 'monospace', fontWeight: 700, boxSizing: 'border-box' }} />
+              <button type="button" onClick={() => setStaffTempPassword(makeTempPassword())}
+                style={{ padding: '0 8px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#f8fafc', cursor: 'pointer' }}>🎲</button>
+            </div>
+          </div>
+          <button type="submit" disabled={creatingStaff}
+            style={{ padding: '8px 14px', borderRadius: '6px', border: 'none', backgroundColor: '#0284c7', color: '#fff', fontSize: '12px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}>
+            {creatingStaff ? 'Creating...' : 'Create & Copy Login'}
           </button>
         </div>
-
-        {generatedInviteUrl && (
-          <div style={{ marginTop: '10px', display: 'flex', gap: '8px', alignItems: 'center', background: '#f8fafc', padding: '8px 10px', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-            <input
-              type="text"
-              readOnly
-              value={generatedInviteUrl}
-              onClick={(e) => (e.target as HTMLInputElement).select()}
-              style={{ flex: 1, border: 'none', background: 'transparent', fontSize: '12px', color: '#0f172a', outline: 'none' }}
-            />
-            <button
-              type="button"
-              onClick={() => {
-                if (navigator.clipboard) navigator.clipboard.writeText(generatedInviteUrl);
-                setSuccessMsg('Invite link copied to clipboard!');
-                setTimeout(() => setSuccessMsg(null), 3000);
-              }}
-              style={{ padding: '5px 10px', borderRadius: '5px', border: '1px solid #bae6fd', background: '#e0f2fe', color: '#0369a1', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
-            >
-              Copy URL
-            </button>
+        {createdCredsText && (
+          <div style={{ marginTop: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', background: '#f0fdf4', padding: '8px 12px', borderRadius: '6px', border: '1px solid #86efac' }}>
+            <pre style={{ margin: 0, fontSize: '11.5px', color: '#14532d', fontFamily: 'monospace', whiteSpace: 'pre-wrap' }}>{createdCredsText}</pre>
+            <button type="button" onClick={() => { if (navigator.clipboard) navigator.clipboard.writeText(createdCredsText); setSuccessMsg('Credentials copied!'); }}
+              style={{ padding: '5px 10px', borderRadius: '5px', border: 'none', background: '#16a34a', color: '#fff', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}>Copy</button>
           </div>
         )}
-      </div>
+      </form>
 
       {successMsg && (
         <div style={{
@@ -563,9 +580,19 @@ export const UserManagementTab: React.FC = () => {
                 <div style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
                   {u.first_name ? `${u.first_name} ${u.last_name}` : u.username}
                 </div>
-                <div style={{ fontSize: '12px', color: '#64748b' }}>
-                  @{u.username} • {u.email || 'No email'}
+                <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>
+                  <strong style={{ color: '#0369a1' }}>ID: {u.username}</strong> • 📞 {u.phone || 'No phone'} • ✉️ {u.email || 'No email'}
                 </div>
+                {u.address && <div style={{ fontSize: '11px', color: '#64748b' }}>📍 {u.address}</div>}
+                {u.pending_profile && (
+                  <div style={{ marginTop: '6px', padding: '6px 10px', background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '6px', fontSize: '11px', color: '#92400e' }}>
+                    <strong>Profile Update Pending:</strong> {u.pending_profile.first_name} {u.pending_profile.last_name} | 📞 {u.pending_profile.phone || '-'} | ✉️ {u.pending_profile.email || '-'}
+                    <div style={{ marginTop: '4px', display: 'flex', gap: '6px' }}>
+                      <button type="button" onClick={() => handleProfileApproval(u, 'profile_approve')} style={{ padding: '3px 8px', background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}>✓ Approve Profile</button>
+                      <button type="button" onClick={() => handleProfileApproval(u, 'profile_reject')} style={{ padding: '3px 8px', background: '#dc2626', color: '#fff', border: 'none', borderRadius: '4px', fontSize: '11px', fontWeight: 600, cursor: 'pointer' }}>Reject</button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -596,6 +623,14 @@ export const UserManagementTab: React.FC = () => {
                   ))}
                 </select>
               </div>
+
+              <button
+                type="button"
+                onClick={() => handleResetPassword(u)}
+                style={{ marginTop: '16px', padding: '7px 10px', fontSize: '12px', fontWeight: 600, color: '#b45309', backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', cursor: 'pointer' }}
+              >
+                🔑 Reset Password
+              </button>
 
               <button
                 type="button"
