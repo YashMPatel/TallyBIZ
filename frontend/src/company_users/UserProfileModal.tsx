@@ -5,14 +5,20 @@ import { API_BASE } from '../utils/erpHelpers';
 interface UserProfileModalProps {
   isOpen: boolean;
   onClose: () => void;
+  lockedMode?: boolean;
+  hasPendingProfile?: boolean;
+  onRefreshStatus?: () => void;
+  onLogout?: () => void;
 }
 
-interface UserProfileModalProps {
-  isOpen: boolean;
-  onClose: () => void;
-}
-
-export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onClose }) => {
+export const UserProfileModal: React.FC<UserProfileModalProps> = ({
+  isOpen,
+  onClose,
+  lockedMode = false,
+  hasPendingProfile = false,
+  onRefreshStatus,
+  onLogout,
+}) => {
   const { user } = useAuth();
   const u: any = user || {};
 
@@ -44,6 +50,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
+  const [countryCode, setCountryCode] = useState('+91');
   const [phone, setPhone] = useState('');
   const [gender, setGender] = useState('OTHER');
   const [address, setAddress] = useState('');
@@ -79,7 +86,24 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
         setFirstName(data.first_name ?? u.first_name ?? '');
         setLastName(data.last_name ?? u.last_name ?? '');
         setEmail(data.email ?? u.email ?? '');
-        setPhone(data.phone ?? prof.phone ?? '');
+        const rawPh = String(data.phone ?? prof.phone ?? '').trim();
+        const digitsOnly = rawPh.replace(/\D/g, '');
+        if (rawPh.startsWith('+1') || (digitsOnly.length === 11 && digitsOnly.startsWith('1'))) {
+          setCountryCode('+1');
+          setPhone(digitsOnly.slice(-10));
+        } else if (rawPh.startsWith('+971')) {
+          setCountryCode('+971');
+          setPhone(digitsOnly.slice(-9));
+        } else if (rawPh.startsWith('+44')) {
+          setCountryCode('+44');
+          setPhone(digitsOnly.slice(-10));
+        } else if (rawPh.startsWith('+61')) {
+          setCountryCode('+61');
+          setPhone(digitsOnly.slice(-9));
+        } else {
+          setCountryCode('+91');
+          setPhone(digitsOnly.slice(-10));
+        }
         setGender(data.gender ?? prof.gender ?? 'OTHER');
         setAddress(data.address ?? prof.address ?? '');
       } else {
@@ -227,6 +251,11 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanDigits = phone.replace(/\D/g, '');
+    if (!cleanDigits || cleanDigits.length !== 10) {
+      alert('Please enter a valid 10-digit mobile number.');
+      return;
+    }
     setLoading(true);
     try {
       const res = await fetch(`${API_BASE}/org/profile/`, {
@@ -239,7 +268,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
           first_name: firstName,
           last_name: lastName,
           email,
-          phone,
+          phone: phone ? `${countryCode} ${phone}` : '',
           gender,
           address,
         }),
@@ -247,8 +276,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
       if (res.ok) {
         const resData = await res.json().catch(() => ({}));
         if (resData.pending_approval) {
-          alert(resData.message || 'Profile changes submitted for Admin approval.');
-          onClose();
+          alert(resData.message || 'Profile changes submitted for Admin approval. You can start working once approved.');
+          if (onRefreshStatus) onRefreshStatus();
+          if (!lockedMode) onClose();
           return;
         }
         try {
@@ -331,6 +361,8 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
   const isAdminOrManager =
     roleLower.includes('admin') ||
     roleLower.includes('manager') ||
+      roleLower.includes('headoffice') ||
+      roleLower.includes('head office') ||
     roleLower.includes('owner') ||
     Boolean(u.is_superuser);
 
@@ -515,6 +547,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
           >
             Profile &amp; Permissions
           </button>
+          {(u.is_superuser || u.is_staff || String(u.role || '').trim().toUpperCase() === 'ADMIN' || String(u.role || '').trim().toUpperCase() === 'SUPERADMIN') && (
           <button
             type="button"
             onClick={() => setActiveTab('company')}
@@ -531,6 +564,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
           >
             Company &amp; Invoice Branding (Logo / UPI QR)
           </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab('password')}
@@ -550,6 +584,40 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
         </div>
 
         <div style={{ padding: '18px 20px', overflowY: 'auto', flex: 1 }}>
+          {lockedMode && (
+            <div style={{
+              marginBottom: '16px',
+              padding: '12px 16px',
+              borderRadius: '8px',
+              background: hasPendingProfile ? '#eff6ff' : '#fffbeb',
+              border: `1px solid ${hasPendingProfile ? '#93c5fd' : '#fcd34d'}`,
+              color: hasPendingProfile ? '#1e3a8a' : '#92400e',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '10px',
+            }}>
+              <div style={{ fontSize: '12.5px', lineHeight: 1.5 }}>
+                <strong>{hasPendingProfile ? '⏳ Awaiting Admin Approval:' : '🔒 Profile Verification Required:'}</strong>{' '}
+                {hasPendingProfile
+                  ? 'Your profile changes have been submitted. Please wait for the Admin to approve your profile before you can access the dashboard and start working.'
+                  : 'Please complete your profile details and update your password below. Once the Admin approves your profile, your dashboard and workspace will be unlocked.'}
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                {onRefreshStatus && (
+                  <button type="button" onClick={onRefreshStatus} style={{ padding: '6px 12px', borderRadius: '6px', border: '1px solid #0284c7', background: '#0284c7', color: '#fff', fontSize: '11.5px', fontWeight: 700, cursor: 'pointer' }}>
+                    🔄 Check Approval Status
+                  </button>
+                )}
+                {onLogout && (
+                  <button type="button" onClick={onLogout} style={{ padding: '6px 12px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', color: '#334155', fontSize: '11.5px', fontWeight: 600, cursor: 'pointer' }}>
+                    Logout
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {activeTab === 'profile' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
               <div
@@ -753,22 +821,44 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({ isOpen, onCl
                 <div style={{ display: 'flex', gap: '10px' }}>
                   <div style={{ flex: 1 }}>
                     <label style={{ fontSize: '11px', fontWeight: '700', color: '#475569' }}>
-                      Phone Number
+                      Mobile Number (10 Digits) *
                     </label>
-                    <input
-                      type="text"
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
-                      placeholder="9876543210"
-                      style={{
-                        width: '100%',
-                        padding: '8px',
-                        border: '1px solid #cbd5e1',
-                        borderRadius: '5px',
-                        marginTop: '4px',
-                        boxSizing: 'border-box',
-                      }}
-                    />
+                    <div style={{ display: 'flex', gap: '6px', marginTop: '4px' }}>
+                      <select
+                        value={countryCode}
+                        onChange={(e) => setCountryCode(e.target.value)}
+                        style={{
+                          padding: '8px 6px',
+                          border: '1px solid #cbd5e1',
+                          borderRadius: '5px',
+                          background: '#f8fafc',
+                          fontWeight: '700',
+                          fontSize: '12px',
+                          color: '#0f172a',
+                        }}
+                      >
+                        <option value="+91">🇮🇳 +91</option>
+                        <option value="+1">🇨🇦/🇺🇸 +1</option>
+                        <option value="+971">🇦🇪 +971</option>
+                        <option value="+44">🇬🇧 +44</option>
+                        <option value="+61">🇦🇺 +61</option>
+                      </select>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        maxLength={10}
+                        value={phone}
+                        onChange={(e) => setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                        placeholder="10-digit mobile number"
+                        style={{
+                          flex: 1,
+                          padding: '8px',
+                          border: '1px solid #cbd5e1',
+                          borderRadius: '5px',
+                          boxSizing: 'border-box',
+                        }}
+                      />
+                    </div>
                   </div>
                   <div style={{ flex: 1 }}>
                     <label style={{ fontSize: '11px', fontWeight: '700', color: '#475569' }}>

@@ -15,6 +15,8 @@ urlpatterns = [
     path('api/accounts/users/pending/', RBACUserManagementView.as_view()),
     path('api/accounts/users/<int:pk>/approve/', RBACUserManagementView.as_view()),
     path('api/accounts/users/<int:pk>/reject/', RBACUserManagementView.as_view()),
+    path('api/accounts/users/<int:pk>/deactivate/', RBACUserManagementView.as_view()),
+    path('api/accounts/users/<int:pk>/reactivate/', RBACUserManagementView.as_view()),
     path('api/accounts/users/<int:pk>/', RBACUserManagementView.as_view()),
     path('api/accounts/users/', RBACUserManagementView.as_view()),
     path('api/accounts/pending-users/', RBACUserManagementView.as_view()),

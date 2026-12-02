@@ -204,12 +204,46 @@ function MainERPApp() {
       .then((rows) => {
         const list = Array.isArray(rows) ? rows : (rows?.units || rows?.results || []);
         setBusinessUnits(list);
-        const savedUnitId = localStorage.getItem('active_unit_id') || 'all';
+        const uAny: any = user || {};
+        const rUpper = String(uAny.role || '').trim().toUpperCase();
+        const isAdminOrHO = Boolean(
+          uAny.is_superuser ||
+          uAny.is_staff ||
+          rUpper === 'ADMIN' ||
+          rUpper === 'SUPERADMIN' ||
+          rUpper === 'HO' ||
+          rUpper.includes('HEAD OFFICE') ||
+          rUpper.includes('HEADOFFICE')
+        );
+        let savedUnitId = localStorage.getItem('active_unit_id') || 'all';
+        const isOnlyAdmin = Boolean(uAny.is_superuser || uAny.is_staff || rUpper === 'ADMIN' || rUpper === 'SUPERADMIN');
+        const isHOSubUser = !isOnlyAdmin && isAdminOrHO;
+        if (isHOSubUser && list.length > 0) {
+          const hoUnit = list.find((u: any) => u.unit_type === 'HO') || list[0];
+          if (hoUnit && (savedUnitId === 'all' || !list.some((u: any) => String(u.id) === String(savedUnitId)))) {
+            savedUnitId = String(hoUnit.id);
+            localStorage.setItem('active_unit_id', savedUnitId);
+            setActiveUnitId(savedUnitId);
+          }
+        }
+        if (!isAdminOrHO && list.length > 0) {
+          const wantType = (rUpper.includes('PRODUCTION') || rUpper.includes('FACTORY') || rUpper.includes('MFG'))
+            ? 'MANUFACTURING'
+            : 'TRADING';
+          const matchedUnit = list.find((u: any) => u.unit_type === wantType) || list.find((u: any) => u.unit_type !== 'HO') || list[0];
+          if (matchedUnit && String(matchedUnit.id) !== String(savedUnitId)) {
+            savedUnitId = String(matchedUnit.id);
+            localStorage.setItem('active_unit_id', savedUnitId);
+            setActiveUnitId(savedUnitId);
+          }
+        }
         const curUnit = list.find((u: any) => String(u.id) === String(savedUnitId));
         if (curUnit?.unit_type === 'MANUFACTURING') {
           setActiveTab((prev) => (prev === 'selling' ? 'production' : prev));
         } else if (curUnit?.unit_type === 'HO') {
           setActiveTab((prev) => (prev === 'selling' ? 'payments' : prev));
+        } else if (curUnit?.unit_type === 'TRADING') {
+          setActiveTab((prev) => (prev === 'production' || prev === 'payments' ? 'selling' : prev));
         }
         setUnitsLoaded(true);
       })
@@ -307,6 +341,75 @@ function MainERPApp() {
   const [showJournalModal, setShowJournalModal] = useState<boolean>(false);
   const [showReconciliationModal, setShowReconciliationModal] = useState<boolean>(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [profileGate, setProfileGate] = useState<{ checked: boolean; verified: boolean; pending: boolean }>({
+    checked: false,
+    verified: false,
+    pending: false,
+  });
+
+  const checkProfileVerificationStatus = useCallback(async () => {
+    const uObj: any = user || {};
+    const roleU = String(uObj.role || '').trim().toUpperCase();
+    const isAdm = Boolean(uObj.is_superuser || uObj.is_staff || roleU === 'ADMIN' || roleU === 'SUPERADMIN');
+    if (!user) {
+      setProfileGate({ checked: false, verified: false, pending: false });
+      return;
+    }
+    if (isAdm) {
+      setProfileGate({ checked: true, verified: true, pending: false });
+      return;
+    }
+    try {
+      const headers: Record<string, string> = {};
+      let tok =
+        uObj.access ||
+        uObj.token ||
+        localStorage.getItem('access_token') ||
+        localStorage.getItem('tallybiz_access') ||
+        localStorage.getItem('access') ||
+        localStorage.getItem('token') ||
+        '';
+      const rbacRaw = localStorage.getItem('rbac_user');
+      if (rbacRaw) {
+        const parsed = JSON.parse(rbacRaw);
+        if (!tok) tok = parsed?.access || parsed?.token || '';
+        if (parsed?.id) headers['X-User-ID'] = String(parsed.id);
+        if (parsed?.username) headers['X-Username'] = String(parsed.username);
+      } else {
+        if (uObj.id) headers['X-User-ID'] = String(uObj.id);
+        if (uObj.username) headers['X-Username'] = String(uObj.username);
+      }
+      if (tok) headers['Authorization'] = `Bearer ${tok}`;
+      const res = await fetch(`${API_BASE}/org/profile/`, { headers, credentials: 'include' });
+      if (res.ok) {
+        const data = await res.json();
+        const isVerified = data.profile_verified === true;
+        setProfileGate({
+          checked: true,
+          verified: isVerified,
+          pending: Boolean(data.has_pending_profile),
+        });
+        if (isVerified) {
+          try {
+            const rbacRaw = localStorage.getItem('rbac_user');
+            if (rbacRaw) {
+              const parsed = JSON.parse(rbacRaw);
+              parsed.profile_verified = true;
+              localStorage.setItem('rbac_user', JSON.stringify(parsed));
+            }
+          } catch {}
+        }
+      } else {
+        setProfileGate({ checked: true, verified: false, pending: false });
+      }
+    } catch {
+      setProfileGate({ checked: true, verified: false, pending: false });
+    }
+  }, [user]);
+
+  useEffect(() => {
+    checkProfileVerificationStatus();
+  }, [checkProfileVerificationStatus]);
   const [showUserDropdown, setShowUserDropdown] = useState(false);
 
   // Request status
@@ -1033,6 +1136,29 @@ function MainERPApp() {
     );
   }
 
+  if (user && !profileGate.checked) {
+    return (
+      <div style={{ minHeight: '100vh', background: '#0f172a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif', fontSize: '14px' }}>
+        Verifying profile approval status...
+      </div>
+    );
+  }
+
+  if (user && !profileGate.verified) {
+    return (
+      <div style={{ minHeight: '100vh', background: '#0f172a', fontFamily: 'sans-serif' }}>
+        <UserProfileModal
+          isOpen={true}
+          onClose={() => {}}
+          lockedMode={true}
+          hasPendingProfile={profileGate.pending}
+          onRefreshStatus={checkProfileVerificationStatus}
+          onLogout={handleCleanLogout}
+        />
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: 'flex', height: '100vh', fontFamily: 'sans-serif', background: '#f8fafc', color: '#0f172a' }}>
       <AppSidebar
@@ -1072,8 +1198,30 @@ function MainERPApp() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px', position: 'relative' }}>
+            {(() => {
+              const uAny: any = user || {};
+              const rUpper = String(uAny.role || '').trim().toUpperCase();
+              const isAdminOrHO = Boolean(
+                uAny.is_superuser ||
+                uAny.is_staff ||
+                rUpper === 'ADMIN' ||
+                rUpper === 'SUPERADMIN' ||
+                rUpper === 'HO' ||
+                rUpper.includes('HEAD OFFICE') ||
+                rUpper.includes('HEADOFFICE') ||
+                businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO'
+              );
+              const assignedUnitObj = businessUnits.find((u: any) => String(u.id) === String(activeUnitId));
+              return (
+                <>
+                  {activeCompany && businessUnits.length > 0 && !isAdminOrHO && assignedUnitObj && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#eff6ff', border: '1px solid #93c5fd', padding: '5px 10px', borderRadius: '6px' }}>
+                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#1d4ed8' }}>DIVISION:</span>
+                      <span style={{ fontSize: '12px', fontWeight: 700, color: '#0f172a' }}>{assignedUnitObj.name}</span>
+                    </div>
+                  )}
 
-            {activeCompany && businessUnits.length > 0 && (
+                  {activeCompany && businessUnits.length > 0 && isAdminOrHO && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#eff6ff', border: '1px solid #93c5fd', padding: '5px 10px', borderRadius: '6px' }}>
                 <span style={{ fontSize: '11px', fontWeight: 700, color: '#1d4ed8' }}>DIVISION:</span>
                 <select
@@ -1100,8 +1248,12 @@ function MainERPApp() {
                   }}
                   style={{ fontSize: '12px', fontWeight: 700, color: '#0f172a', background: 'transparent', border: 'none', outline: 'none', cursor: 'pointer' }}
                 >
-                  <option value="all">All Divisions (Consolidated)</option>
-                  {businessUnits.map((u: any) => (
+                  {(uAny.is_superuser || uAny.is_staff || rUpper === 'ADMIN' || rUpper === 'SUPERADMIN') && (
+                    <option value="all">All Divisions (Consolidated)</option>
+                  )}
+                  {businessUnits
+                    .filter((u: any) => (uAny.is_superuser || uAny.is_staff || rUpper === 'ADMIN' || rUpper === 'SUPERADMIN') ? u.unit_type !== 'HO' : true)
+                    .map((u: any) => (
                     <option key={u.id} value={String(u.id)}>
                       {u.name}
                     </option>
@@ -1118,7 +1270,7 @@ function MainERPApp() {
               </div>
             )}
 
-            {activeCompany && (
+            {activeCompany && isAdminOrHO && (
               <div style={{ position: 'relative' }}>
                 <button
                   type="button"
@@ -1478,12 +1630,13 @@ function MainERPApp() {
             {activeCompany && (
               <div
                 onClick={() => {
+                  if (!isAdminOrHO) return;
                   if (activeCompany?.id) localStorage.setItem('last_active_company_id', String(activeCompany.id));
                   localStorage.removeItem('active_company');
                   localStorage.removeItem('active_company_id');
                   setActiveCompany(null);
                 }}
-                title="Press Esc to switch company or division"
+                title={isAdminOrHO ? "Press Esc to switch company or division" : activeCompany.name}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -1492,15 +1645,17 @@ function MainERPApp() {
                   border: '1px solid #cbd5e1',
                   padding: '6px 12px',
                   borderRadius: '6px',
-                  cursor: 'pointer',
+                  cursor: isAdminOrHO ? 'pointer' : 'default',
                 }}
               >
                 <span style={{ fontSize: '12px', fontWeight: 700, color: '#0f172a' }}>
                   {activeCompany.name} ({activeCompany.symbol || activeCompany.currency_symbol || '₹'})
                 </span>
-                <span style={{ fontSize: '10px', fontWeight: 700, color: '#475569', background: '#e2e8f0', padding: '2px 6px', borderRadius: '4px' }}>
-                  Esc
-                </span>
+                {isAdminOrHO && (
+                  <span style={{ fontSize: '10px', fontWeight: 700, color: '#475569', background: '#e2e8f0', padding: '2px 6px', borderRadius: '4px' }}>
+                    Esc
+                  </span>
+                )}
               </div>
             )}
 
@@ -1534,6 +1689,9 @@ function MainERPApp() {
                 </div>
               )}
             </div>
+                </>
+              );
+            })()}
           </div>
         </header>
 

@@ -143,6 +143,7 @@ class RBACUserManagementView(APIView):
                 'assigned_unit_name': unit_name,
                 'can_view_all_units': unit_id is None,
                 'is_approved': p.is_approved,
+                'is_active': u.is_active,
                 'custom_permissions': getattr(p, 'custom_permissions', []) or [],
                 'is_superuser': u.is_superuser,
                 'date_joined': u.date_joined.strftime('%Y-%m-%d') if u.date_joined else '',
@@ -169,10 +170,23 @@ class RBACUserManagementView(APIView):
         if action in ['approve', 'accept'] or data.get('action') in ['approve', 'update_access'] or data.get('is_approved') is True:
             if data.get('action') != 'update_access':
                 profile.is_approved = True
+            _cp_app = dict(profile.custom_permissions) if isinstance(profile.custom_permissions, dict) else {'allowed': profile.custom_permissions or [], 'revoked': []}
+            _cp_app['profile_verified'] = True
+            profile.custom_permissions = _cp_app
             if data.get('role'):
                 profile.role = data.get('role')
             if isinstance(data.get('custom_permissions'), (list, dict)):
-                profile.custom_permissions = data.get('custom_permissions')
+                incoming_cp = data.get('custom_permissions')
+                prev_cp = profile.custom_permissions if isinstance(profile.custom_permissions, dict) else {}
+                if isinstance(incoming_cp, dict):
+                    merged_cp = dict(prev_cp)
+                    merged_cp.update(incoming_cp)
+                else:
+                    merged_cp = dict(prev_cp)
+                    merged_cp['allowed'] = list(incoming_cp)
+                if profile.is_approved:
+                    merged_cp['profile_verified'] = True
+                profile.custom_permissions = merged_cp
             if data.get('company') or data.get('company_id'):
                 cid = data.get('company') or data.get('company_id')
                 if req_user and not req_user.is_superuser:
@@ -210,8 +224,10 @@ class RBACUserManagementView(APIView):
                 org_p.gender = pend.get('gender', org_p.gender)
                 org_p.address = pend.get('address', org_p.address)
                 org_p.save()
-                profile.custom_permissions = raw_cp
-                profile.save()
+            updated_cp = dict(raw_cp)
+            updated_cp['profile_verified'] = True
+            profile.custom_permissions = updated_cp
+            profile.save(update_fields=['custom_permissions'])
             return Response({'message': f'Profile update approved for {profile.user.username}!'}, status=status.HTTP_200_OK)
 
         if action == 'profile-reject' or data.get('action') == 'profile_reject':
@@ -228,6 +244,40 @@ class RBACUserManagementView(APIView):
             profile.user.set_password(new_pw)
             profile.user.save()
             return Response({'message': f'Temporary password updated for {profile.user.username}!'}, status=status.HTTP_200_OK)
+
+        if action in ['deactivate', 'reactivate'] or data.get('action') in ['deactivate', 'reactivate']:
+            import secrets
+            act = action if action in ['deactivate', 'reactivate'] else data.get('action')
+            req_role = ''
+            if req_user:
+                rp = UserProfile.objects.filter(user=req_user).first()
+                req_role = str((rp.role if rp else '') or '').strip().upper()
+            is_caller_super = bool(req_user and (req_user.is_superuser or req_user.is_staff or req_role in ('ADMIN', 'SUPERADMIN')))
+            if not is_caller_super:
+                return Response({'error': 'Only Superadmin / Owner can deactivate or reactivate users.'}, status=status.HTTP_403_FORBIDDEN)
+            u = profile.user
+            target_role = str(profile.role or '').strip().upper()
+            if u.is_superuser or target_role in ('ADMIN', 'SUPERADMIN') or (req_user and u.id == req_user.id):
+                return Response({'error': 'Superadmin accounts cannot be deactivated.'}, status=status.HTTP_400_BAD_REQUEST)
+            if act == 'deactivate':
+                u.is_active = False
+                u.set_password(secrets.token_urlsafe(18))
+                u.save()
+                profile.is_approved = False
+                profile.custom_permissions = {'allowed': [], 'revoked': [], 'profile_verified': False, 'deactivated': True}
+                profile.save(update_fields=['is_approved', 'custom_permissions'])
+                return Response({'message': f'User "{u.username}" deactivated, permissions cleared, password rotated, and past vouchers preserved.'}, status=status.HTTP_200_OK)
+            else:
+                new_pw = str(data.get('new_password') or '').strip()
+                if len(new_pw) < 4:
+                    return Response({'error': 'Temporary password (min 4 chars) is required to re-activate.'}, status=status.HTTP_400_BAD_REQUEST)
+                u.is_active = True
+                u.set_password(new_pw)
+                u.save()
+                profile.is_approved = True
+                profile.custom_permissions = {'allowed': [], 'revoked': [], 'profile_verified': True}
+                profile.save(update_fields=['is_approved', 'custom_permissions'])
+                return Response({'message': f'User "{u.username}" re-activated with new temporary password!'}, status=status.HTTP_200_OK)
 
         if action in ['reject', 'delete'] or data.get('action') == 'reject':
             u = profile.user
@@ -309,7 +359,7 @@ class RBACInviteLinkView(APIView):
         first_name = (data.get('first_name') or '').strip()
         last_name = (data.get('last_name') or '').strip()
         role = (data.get('role') or 'Sales User').strip()
-        if role not in ('Sales User', 'Manager', 'ADMIN', 'MANAGER', 'SALES_USER'):
+        if role not in ('Sales User', 'Manager', 'Staff', 'Headoffice (CA)', 'ADMIN', 'MANAGER', 'SALES_USER', 'STAFF', 'HEADOFFICE (CA)', 'HO'):
             role = 'Sales User'
 
         payload = {
@@ -353,6 +403,29 @@ class RBACCreateStaffView(APIView):
             return Response({'error': 'Fixed User ID (Username) is required.'}, status=status.HTTP_400_BAD_REQUEST)
         if len(temp_password) < 4:
             return Response({'error': 'Temporary password must be at least 4 characters.'}, status=status.HTTP_400_BAD_REQUEST)
+        import re as _re
+        from core_org.models import OrgUserProfile as _OrgProf
+        norm_u = _re.sub(r'[^a-z0-9]', '', username.lower())
+        for ex_u in User.objects.values_list('username', flat=True):
+            if ex_u and (ex_u.lower() == username.lower() or (norm_u and _re.sub(r'[^a-z0-9]', '', ex_u.lower()) == norm_u)):
+                return Response({'error': f'Username "{username}" already exists (or matches an existing user). Please choose a different username.'}, status=400)
+        s_phone = str(data.get('phone', '') or '').strip()
+        if s_phone:
+            s_digits = _re.sub(r'\D', '', s_phone)
+            if len(s_digits) < 10:
+                return Response({'error': 'Phone number must be exactly 10 digits.'}, status=400)
+            s_last10 = s_digits[-10:]
+            for p_obj in _OrgProf.objects.all():
+                ex_d = _re.sub(r'\D', '', str(p_obj.phone or ''))
+                if ex_d and ex_d[-10:] == s_last10:
+                    return Response({'error': 'This phone number is already registered with another user. Please change your number.'}, status=400)
+        s_email = str(data.get('email', '') or '').strip()
+        if s_email and User.objects.filter(email__iexact=s_email).exists():
+            return Response({'error': 'This email address is already registered with another user.'}, status=400)
+        s_fn = str(data.get('first_name', '') or '').strip()
+        s_ln = str(data.get('last_name', '') or '').strip()
+        if s_fn and User.objects.filter(first_name__iexact=s_fn, last_name__iexact=s_ln).exists():
+            return Response({'error': 'A user with this exact full name already exists.'}, status=400)
         if User.objects.filter(username__iexact=username).exists():
             return Response({'error': f'User ID "{username}" already exists.'}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -377,7 +450,7 @@ class RBACCreateStaffView(APIView):
         )
         UserProfile.objects.update_or_create(
             user=new_user,
-            defaults={'role': role, 'company': target_company, 'is_approved': True, 'custom_permissions': {'allowed': [], 'revoked': []}}
+            defaults={'role': role, 'company': target_company, 'is_approved': True, 'custom_permissions': {'allowed': [], 'revoked': [], 'profile_verified': False}}
         )
         org_comp = OrgCompany.objects.filter(id=target_company.id).first() or OrgCompany.objects.filter(name=target_company.name).first()
         OrgProf.objects.update_or_create(user=new_user, defaults={'phone': phone, 'is_approved': True, 'active_company': org_comp})

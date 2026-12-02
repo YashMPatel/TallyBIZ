@@ -82,7 +82,7 @@ export const UserManagementTab: React.FC = () => {
   const isRoleDefault = (roleStr: string, mod: typeof ALL_MODULES[0]) => {
     const r = String(roleStr || '').trim().toUpperCase().replace(/\s+/g, '_');
     if (r === 'ADMIN') return true;
-    if (r === 'MANAGER') return mod.mgrDefault;
+    if (r === 'MANAGER' || r.includes('HEADOFFICE') || r.includes('HEAD_OFFICE')) return mod.mgrDefault;
     return mod.salesDefault;
   };
 
@@ -357,6 +357,7 @@ export const UserManagementTab: React.FC = () => {
               <option value="Sales User">Sales User</option>
               <option value="Manager">Manager</option>
               <option value="Staff">Staff</option>
+              <option value="Headoffice (CA)">Headoffice (CA)</option>
               <option value="ADMIN">Admin</option>
             </select>
           </div>
@@ -399,7 +400,7 @@ export const UserManagementTab: React.FC = () => {
 
       {/* Pending Approval Requests */}
       {(() => {
-        const pendingList = pendingUsers.filter((u) => !u.is_approved);
+        const pendingList = pendingUsers.filter((u) => !u.is_approved && (u as any).is_active !== false);
         return pendingList.length === 0 ? (
         <div style={{
           backgroundColor: '#ffffff',
@@ -479,6 +480,7 @@ export const UserManagementTab: React.FC = () => {
                   }}
                 >
                   <option value="Admin">Admin</option>
+                  <option value="Headoffice (CA)">Headoffice (CA)</option>
                   <option value="Manager">Manager</option>
                   <option value="Sales User">Sales User</option>
                   <option value="Staff">Staff</option>
@@ -556,9 +558,9 @@ export const UserManagementTab: React.FC = () => {
       {/* Approved / Active Users List */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '8px' }}>
         <div style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
-          Approved / Active Users ({pendingUsers.filter((u) => u.is_approved).length})
+          Approved / Active Users ({pendingUsers.filter((u) => u.is_approved && (u as any).is_active !== false).length})
         </div>
-        {pendingUsers.filter((u) => u.is_approved).map((u) => (
+        {pendingUsers.filter((u) => u.is_approved && (u as any).is_active !== false).map((u) => (
           <div
             key={u.id}
             style={{
@@ -605,6 +607,7 @@ export const UserManagementTab: React.FC = () => {
                   style={{ padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#fff' }}
                 >
                   <option value="ADMIN">Admin</option>
+                  <option value="Headoffice (CA)">Headoffice (CA)</option>
                   <option value="Manager">Manager</option>
                   <option value="Sales User">Sales User</option>
                   <option value="Staff">Staff</option>
@@ -646,6 +649,44 @@ export const UserManagementTab: React.FC = () => {
               >
                 Save
               </button>
+
+              {(() => {
+                let caller: any = {};
+                try { caller = JSON.parse(localStorage.getItem('user') || '{}'); } catch {}
+                const cRole = String(caller?.role || '').trim().toUpperCase();
+                const isCallerSuper = Boolean(caller?.is_superuser || caller?.is_staff || cRole === 'ADMIN' || cRole === 'SUPERADMIN' || cRole === 'OWNER' || !cRole);
+                const tRole = String(u.role || '').trim().toUpperCase();
+                const isTargetSuper = Boolean((u as any).is_superuser || tRole === 'ADMIN' || tRole === 'SUPERADMIN' || String(caller?.username || '') === String(u.username || ''));
+                if (!isCallerSuper || isTargetSuper) return null;
+                return (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!window.confirm(`Deactivate user "${u.username}"?\n\n• All permissions will be removed immediately\n• Login password will be auto-rotated (locked)\n• Moved to Inactive Users section\n• All past invoices & vouchers remain 100% safe`)) return;
+                      try {
+                        const res = await fetch(`${API_BASE}/accounts/users/${u.id}/deactivate/`, {
+                          method: 'POST',
+                          headers: authHeaders(),
+                          body: JSON.stringify({ action: 'deactivate' }),
+                        });
+                        const d = await res.json().catch(() => ({}));
+                        if (!res.ok) {
+                          alert(d?.error || 'Failed to deactivate user.');
+                          return;
+                        }
+                        alert(d?.message || `User "${u.username}" moved to Inactive Users.`);
+                        void fetchPendingUsers();
+                      } catch {
+                        alert('Network error while deactivating user.');
+                      }
+                    }}
+                    title="Deactivate User (Superadmin Only)"
+                    style={{ marginTop: '16px', padding: '7px 10px', fontSize: '12px', fontWeight: 600, color: '#dc2626', backgroundColor: '#fef2f2', border: '1px solid #fecaca', borderRadius: '6px', cursor: 'pointer' }}
+                  >
+                    ⛔ Deactivate
+                  </button>
+                );
+              })()}
             </div>
           </div>
           {expandedUserId === u.id && (
@@ -691,6 +732,93 @@ export const UserManagementTab: React.FC = () => {
           </div>
         ))}
       </div>
+
+      {/* Inactive / Deactivated Users (Separate Audit-Safe Section) */}
+      {pendingUsers.filter((u) => (u as any).is_active === false).length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px', padding: '16px', backgroundColor: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '12px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ fontSize: '14px', fontWeight: 700, color: '#475569' }}>
+              ⛔ Inactive / Deactivated Users ({pendingUsers.filter((u) => (u as any).is_active === false).length})
+            </div>
+            <span style={{ fontSize: '11px', color: '#64748b' }}>
+              Login locked • Password auto-rotated • All permissions removed • Past vouchers preserved
+            </span>
+          </div>
+          {pendingUsers.filter((u) => (u as any).is_active === false).map((u) => (
+            <div
+              key={u.id}
+              style={{
+                backgroundColor: '#ffffff',
+                border: '1px solid #e2e8f0',
+                borderRadius: '10px',
+                padding: '12px 18px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '14px',
+                flexWrap: 'wrap',
+                opacity: 0.88,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <div style={{ width: '36px', height: '36px', borderRadius: '50%', backgroundColor: '#94a3b8', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: '13px' }}>
+                  {u.username.substring(0, 2).toUpperCase()}
+                </div>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#334155' }}>
+                      {u.first_name ? `${u.first_name} ${u.last_name}` : u.username}
+                    </span>
+                    <span style={{ fontSize: '10px', fontWeight: 700, color: '#dc2626', backgroundColor: '#fef2f2', border: '1px solid #fecaca', padding: '1px 7px', borderRadius: '999px' }}>
+                      INACTIVE • 0 PERMISSIONS
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                    <strong>ID: {u.username}</strong> • Role: {u.role} • 📞 {u.phone || 'No phone'} • ✉️ {u.email || 'No email'}
+                  </div>
+                </div>
+              </div>
+
+              {(() => {
+                let caller: any = {};
+                try { caller = JSON.parse(localStorage.getItem('user') || '{}'); } catch {}
+                const cRole = String(caller?.role || '').trim().toUpperCase();
+                const isCallerSuper = Boolean(caller?.is_superuser || caller?.is_staff || cRole === 'ADMIN' || cRole === 'SUPERADMIN' || cRole === 'OWNER' || !cRole);
+                if (!isCallerSuper) return null;
+                return (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const newPw = window.prompt(`Re-Activate user "${u.username}". Enter a new temporary password (min 4 chars):`, makeTempPassword());
+                      if (!newPw || newPw.trim().length < 4) return;
+                      try {
+                        const res = await fetch(`${API_BASE}/accounts/users/${u.id}/reactivate/`, {
+                          method: 'POST',
+                          headers: authHeaders(),
+                          body: JSON.stringify({ action: 'reactivate', new_password: newPw.trim() }),
+                        });
+                        const d = await res.json().catch(() => ({}));
+                        if (!res.ok) {
+                          alert(d?.error || 'Failed to re-activate user.');
+                          return;
+                        }
+                        alert(`${d?.message || 'User re-activated!'}
+Temporary Password: ${newPw.trim()}`);
+                        void fetchPendingUsers();
+                      } catch {
+                        alert('Network error while re-activating user.');
+                      }
+                    }}
+                    style={{ padding: '6px 12px', fontSize: '12px', fontWeight: 600, color: '#047857', backgroundColor: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: '6px', cursor: 'pointer' }}
+                  >
+                    ♻️ Re-Activate
+                  </button>
+                );
+              })()}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };
