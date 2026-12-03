@@ -65,6 +65,16 @@ class UserSignupSerializer(serializers.ModelSerializer):
             if AccountsCompany.objects.filter(name__iexact=company_name).exists():
                 raise serializers.ValidationError({'company_name': f'Company "{company_name}" already exists. If you are joining an existing company, please use an Admin Invite Link.'})
 
+        raw_phone = (attrs.get('phone') or '').strip()
+        digits = ''.join(ch for ch in raw_phone if ch.isdigit())
+        if len(digits) < 10:
+            raise serializers.ValidationError({'phone': 'A valid 10-digit Mobile Number is required.'})
+        last10 = digits[-10:]
+        for existing_p in OrgUserProfile.objects.exclude(phone__isnull=True).exclude(phone=''):
+            ex_digits = ''.join(ch for ch in str(existing_p.phone) if ch.isdigit())
+            if len(ex_digits) >= 10 and ex_digits[-10:] == last10:
+                raise serializers.ValidationError({'phone': f'Mobile number ending in {last10} is already registered with another account.'})
+
         return attrs
 
     def create(self, validated_data):

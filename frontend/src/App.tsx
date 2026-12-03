@@ -1252,7 +1252,7 @@ function MainERPApp() {
                     <option value="all">All Divisions (Consolidated)</option>
                   )}
                   {businessUnits
-                    .filter((u: any) => (uAny.is_superuser || uAny.is_staff || rUpper === 'ADMIN' || rUpper === 'SUPERADMIN') ? u.unit_type !== 'HO' : true)
+                    
                     .map((u: any) => (
                     <option key={u.id} value={String(u.id)}>
                       {u.name}

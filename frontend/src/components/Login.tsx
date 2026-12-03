@@ -25,8 +25,10 @@ const SignupModal: React.FC<{
     username: '',
     email: '',
     password: '',
+    confirm_password: '',
     first_name: '',
     last_name: '',
+    country_code: '+91',
     phone: '',
     gender: 'MALE',
     address: '',
@@ -50,12 +52,27 @@ const SignupModal: React.FC<{
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (formData.password.length < 4) {
+      alert('Password must be at least 4 characters long.');
+      return;
+    }
+    if (formData.password !== formData.confirm_password) {
+      alert('Password and Confirm Password do not match!');
+      return;
+    }
+    const cleanDigits = formData.phone.replace(/\D/g, '');
+    if (cleanDigits.length !== 10) {
+      alert('Please enter a valid 10-digit mobile number.');
+      return;
+    }
     setLoading(true);
 
     try {
+      const formattedPhone = `${formData.country_code} ${cleanDigits}`;
+      const { country_code: _cc, confirm_password: _cp, ...restForm } = formData;
       const payload = isInvited
-        ? { ...formData, invite_token: inviteToken }
-        : { ...formData };
+        ? { ...restForm, phone: formattedPhone, invite_token: inviteToken }
+        : { ...restForm, phone: formattedPhone };
 
       const res = await fetch(`${API_BASE}/org/signup/`, {
         method: 'POST',
@@ -183,15 +200,55 @@ const SignupModal: React.FC<{
             <input required type="email" value={formData.email} onChange={(e) => setFormData({ ...formData, email: e.target.value })} style={{ width: '100%', padding: '8px', border: '1px solid #cbd5e1', borderRadius: '6px', boxSizing: 'border-box' }} />
           </div>
 
-          <div>
-            <label style={{ fontSize: '11px', fontWeight: 'bold', color: '#475569' }}>Password *</label>
-            <input required type="password" value={formData.password} onChange={(e) => setFormData({ ...formData, password: e.target.value })} style={{ width: '100%', padding: '8px', border: '1px solid #cbd5e1', borderRadius: '6px', boxSizing: 'border-box' }} />
+          <div style={{ display: 'flex', gap: '10px' }}>
+            <div style={{ flex: 1 }}>
+              <label style={{ fontSize: '11px', fontWeight: 'bold', color: '#475569' }}>Password *</label>
+              <input required type="password" placeholder="Min 4 chars" value={formData.password} onChange={(e) => setFormData({ ...formData, password: e.target.value })} style={{ width: '100%', padding: '8px', border: '1px solid #cbd5e1', borderRadius: '6px', boxSizing: 'border-box' }} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <label style={{ fontSize: '11px', fontWeight: 'bold', color: '#475569' }}>Confirm Password *</label>
+              <input
+                required
+                type="password"
+                placeholder="Re-enter password"
+                value={formData.confirm_password}
+                onChange={(e) => setFormData({ ...formData, confirm_password: e.target.value })}
+                style={{
+                  width: '100%',
+                  padding: '8px',
+                  border: `1px solid ${formData.confirm_password && formData.password !== formData.confirm_password ? '#ef4444' : '#cbd5e1'}`,
+                  borderRadius: '6px',
+                  boxSizing: 'border-box',
+                }}
+              />
+            </div>
           </div>
 
           <div style={{ display: 'flex', gap: '10px' }}>
-            <div style={{ flex: 1 }}>
-              <label style={{ fontSize: '11px', fontWeight: 'bold', color: '#475569' }}>Phone Number</label>
-              <input type="text" value={formData.phone} onChange={(e) => setFormData({ ...formData, phone: e.target.value })} style={{ width: '100%', padding: '8px', border: '1px solid #cbd5e1', borderRadius: '6px', boxSizing: 'border-box' }} />
+            <div style={{ flex: 1.4 }}>
+              <label style={{ fontSize: '11px', fontWeight: 'bold', color: '#475569' }}>Mobile Number (10 Digits) *</label>
+              <div style={{ display: 'flex', gap: '4px' }}>
+                <select
+                  value={formData.country_code}
+                  onChange={(e) => setFormData({ ...formData, country_code: e.target.value })}
+                  style={{ width: '78px', padding: '8px 4px', border: '1px solid #cbd5e1', borderRadius: '6px', background: '#f8fafc', fontSize: '12px', fontWeight: 600 }}
+                >
+                  <option value="+91">IN +91</option>
+                  <option value="+1">CA/US +1</option>
+                  <option value="+971">AE +971</option>
+                  <option value="+44">UK +44</option>
+                  <option value="+61">AU +61</option>
+                </select>
+                <input
+                  required
+                  type="tel"
+                  maxLength={10}
+                  placeholder="9876543210"
+                  value={formData.phone}
+                  onChange={(e) => setFormData({ ...formData, phone: e.target.value.replace(/\D/g, '').slice(0, 10) })}
+                  style={{ flex: 1, minWidth: 0, padding: '8px', border: '1px solid #cbd5e1', borderRadius: '6px', boxSizing: 'border-box' }}
+                />
+              </div>
             </div>
             <div style={{ flex: 1 }}>
               <label style={{ fontSize: '11px', fontWeight: 'bold', color: '#475569' }}>Gender</label>
@@ -228,6 +285,38 @@ export const Login: React.FC = () => {
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [showSignup, setShowSignup] = useState(false);
+  const [showForgot, setShowForgot] = useState(false);
+  const [forgotId, setForgotId] = useState('');
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [forgotResult, setForgotResult] = useState<{ ok: boolean; text: string; preview?: string } | null>(null);
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!forgotId.trim()) return;
+    setForgotLoading(true);
+    setForgotResult(null);
+    try {
+      const res = await fetch(`${API_BASE}/org/forgot-password/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: forgotId.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setForgotResult({ ok: false, text: data?.error || 'Failed to reset password.' });
+      } else {
+        setForgotResult({
+          ok: true,
+          text: data?.message || 'Temporary password sent to your registered email.',
+          preview: data?.temp_password_preview,
+        });
+      }
+    } catch {
+      setForgotResult({ ok: false, text: 'Server connection error. Please try again.' });
+    } finally {
+      setForgotLoading(false);
+    }
+  };
   const [inviteToken, setInviteToken] = useState('');
   const [inviteInfo, setInviteInfo] = useState<InviteInfo | null>(null);
 
@@ -373,9 +462,18 @@ export const Login: React.FC = () => {
           </div>
 
           <div>
-            <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', color: '#475569', marginBottom: '6px', textTransform: 'uppercase' }}>
-              Password
-            </label>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+              <label style={{ fontSize: '12px', fontWeight: '600', color: '#475569', textTransform: 'uppercase' }}>
+                Password
+              </label>
+              <button
+                type="button"
+                onClick={() => { setForgotId(username); setForgotResult(null); setShowForgot(true); }}
+                style={{ background: 'none', border: 'none', color: '#0284c7', fontSize: '12px', fontWeight: 600, cursor: 'pointer', padding: 0 }}
+              >
+                Forgot Password?
+              </button>
+            </div>
             <input
               type="password"
               required
@@ -422,6 +520,53 @@ export const Login: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {showForgot && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10001 }}>
+          <div style={{ background: '#fff', borderRadius: '12px', width: '400px', maxWidth: '92vw', padding: '24px', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.3)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+              <h3 style={{ margin: 0, fontSize: '17px', color: '#0f172a' }}>Forgot Password</h3>
+              <button type="button" onClick={() => setShowForgot(false)} style={{ background: 'transparent', border: 'none', fontSize: '18px', cursor: 'pointer', color: '#64748b' }}>✕</button>
+            </div>
+            <p style={{ margin: '0 0 14px 0', fontSize: '12px', color: '#64748b', lineHeight: 1.5 }}>
+              Enter your <strong>Username</strong> or <strong>Registered Email</strong>. A new temporary password will be emailed to active accounts only.
+            </p>
+            <form onSubmit={handleForgotSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <input
+                type="text"
+                required
+                placeholder="Username or Registered Email"
+                value={forgotId}
+                onChange={(e) => setForgotId(e.target.value)}
+                style={{ width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', boxSizing: 'border-box' }}
+              />
+              {forgotResult && (
+                <div style={{
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  fontSize: '12px',
+                  background: forgotResult.ok ? '#f0fdf4' : '#fef2f2',
+                  border: `1px solid ${forgotResult.ok ? '#bbf7d0' : '#fecaca'}`,
+                  color: forgotResult.ok ? '#15803d' : '#b91c1c',
+                }}>
+                  <div>{forgotResult.text}</div>
+                  {forgotResult.preview && (
+                    <div style={{ marginTop: '6px', fontWeight: 700, fontFamily: 'monospace', fontSize: '13px' }}>
+                      Temp Password: {forgotResult.preview}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
+                <button type="button" onClick={() => setShowForgot(false)} style={{ padding: '8px 14px', background: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '6px', cursor: 'pointer', fontSize: '13px' }}>Close</button>
+                <button type="submit" disabled={forgotLoading} style={{ padding: '8px 16px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 600, fontSize: '13px' }}>
+                  {forgotLoading ? 'Sending...' : 'Send Temporary Password'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       <SignupModal
         isOpen={showSignup}

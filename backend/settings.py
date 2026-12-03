@@ -174,11 +174,17 @@ STATIC_URL = 'static/'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+import os as _os
+EMAIL_HOST = _os.environ.get('EMAIL_HOST', '')
+EMAIL_PORT = int(_os.environ.get('EMAIL_PORT', '587'))
+EMAIL_USE_TLS = _os.environ.get('EMAIL_USE_TLS', 'True').lower() in ('true', '1', 'yes')
+EMAIL_HOST_USER = _os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = _os.environ.get('EMAIL_HOST_PASSWORD', '')
+DEFAULT_FROM_EMAIL = _os.environ.get('DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'noreply@tallybiz.yantresh.com')
+if EMAIL_HOST and EMAIL_HOST_USER:
+    EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+else:
+    EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
 
 from datetime import timedelta
 

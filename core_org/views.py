@@ -308,3 +308,84 @@ def approve_user_access(request):
             return Response({"error": "User not found."}, status=status.HTTP_404_NOT_FOUND)
 
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(['POST'])
+@permission_classes([permissions.AllowAny])
+def forgot_password(request):
+    import secrets
+    import string
+    from django.conf import settings
+    from django.core.mail import send_mail
+    from django.db.models import Q
+    from accounts.models import UserProfile as AccountsUserProfile
+
+    identifier = str(request.data.get('identifier') or request.data.get('username') or request.data.get('email') or '').strip()
+    if not identifier:
+        return Response({'error': 'Please enter your Username or Registered Email.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    user = User.objects.filter(Q(username__iexact=identifier) | Q(email__iexact=identifier)).first()
+    if not user:
+        return Response({'error': 'No active account found with that Username or Email.'}, status=status.HTTP_404_NOT_FOUND)
+
+    acc_prof = AccountsUserProfile.objects.filter(user=user).first()
+    org_prof = OrgUserProfile.objects.filter(user=user).first()
+    raw_cp = (acc_prof.custom_permissions if acc_prof and isinstance(acc_prof.custom_permissions, dict) else {}) or {}
+
+    if not user.is_active or raw_cp.get('deactivated') is True:
+        return Response(
+            {'error': 'This account has been deactivated by the Admin. Password reset is blocked.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    is_super = bool(user.is_superuser or user.is_staff or (acc_prof and str(acc_prof.role or '').strip().upper() in ('ADMIN', 'SUPERADMIN')))
+    is_approved = bool(is_super or (acc_prof and acc_prof.is_approved) or (org_prof and org_prof.is_approved))
+    if not is_approved:
+        return Response(
+            {'error': 'Your account is pending Admin approval and cannot reset password yet.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    recipient = (user.email or '').strip()
+    if not recipient or '@' not in recipient:
+        return Response(
+            {'error': 'No valid email address is registered on this account. Please contact your Company Admin.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    alphabet = string.ascii_letters + string.digits
+    temp_pw = 'TB@' + ''.join(secrets.choice(alphabet) for _ in range(7))
+    user.set_password(temp_pw)
+    user.save(update_fields=['password'])
+
+    parts = recipient.split('@')
+    masked_email = (parts[0][:2] + '***@' + parts[1]) if len(parts[0]) > 2 else ('***@' + parts[1])
+
+    smtp_configured = bool(getattr(settings, 'EMAIL_HOST', '') and getattr(settings, 'EMAIL_HOST_USER', ''))
+    try:
+        send_mail(
+            subject='TallyBIZ ERP — Temporary Password Reset',
+            message=(
+                f"Hello {user.first_name or user.username},\n\n"
+                f"A temporary password has been generated for your TallyBIZ ERP account.\n\n"
+                f"Username: {user.username}\n"
+                f"Temporary Password: {temp_pw}\n\n"
+                f"Please sign in using this temporary password and change it immediately from your User Profile.\n\n"
+                f"— TallyBIZ Security"
+            ),
+            from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@tallybiz.yantresh.com'),
+            recipient_list=[recipient],
+            fail_silently=False,
+        )
+    except Exception as exc:
+        return Response(
+            {'error': f'Failed to send email ({exc}). Please contact your Admin to reset password.'},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
+    if smtp_configured:
+        return Response({'message': f'Temporary password sent to your registered email ({masked_email}).'}, status=status.HTTP_200_OK)
+    return Response({
+        'message': f'Temporary password generated for {masked_email} (Email SMTP not yet configured on server — check server console or use temporary password below):',
+        'temp_password_preview': temp_pw,
+    }, status=status.HTTP_200_OK)
