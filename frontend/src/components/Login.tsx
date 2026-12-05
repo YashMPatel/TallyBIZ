@@ -388,22 +388,27 @@ export const Login: React.FC = () => {
     }}>
       <div style={{ textAlign: 'center', marginBottom: '24px' }}>
         <div style={{
-          width: '48px',
-          height: '48px',
-          background: '#0284c7',
+          width: '60px',
+          height: '60px',
+          background: 'linear-gradient(135deg, #0f172a 0%, #0284c7 100%)',
           color: '#ffffff',
-          borderRadius: '12px',
+          borderRadius: '10px',
           display: 'flex',
+          flexDirection: 'column',
           alignItems: 'center',
           justifyContent: 'center',
-          fontSize: '24px',
-          fontWeight: 'bold',
-          margin: '0 auto 12px auto',
-          boxShadow: '0 4px 12px rgba(2, 132, 199, 0.25)',
+          margin: '0 auto 10px auto',
+          border: '2px solid #0284c7',
+          boxShadow: '0 6px 16px rgba(2, 132, 199, 0.25)',
         }}>
-          E
+          <span style={{ fontSize: '21px', fontWeight: 900, letterSpacing: '-0.5px', lineHeight: 1 }}>
+            T<span style={{ color: '#38bdf8' }}>B</span>
+          </span>
+          <span style={{ fontSize: '8px', fontWeight: 800, letterSpacing: '0.6px', marginTop: '3px', color: '#e0f2fe' }}>
+            TALLYBIZ
+          </span>
         </div>
-        <h2 style={{ fontSize: '24px', fontWeight: 'bold', color: '#0f172a', margin: '0 0 6px 0' }}>Sign In</h2>
+        <h2 style={{ fontSize: '22px', fontWeight: 'bold', color: '#0f172a', margin: '0 0 6px 0' }}>Sign In</h2>
         <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Welcome! Please sign in to continue.</p>
       </div>
 

@@ -69,6 +69,8 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
   const [err, setErr] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [ledgerFilter, setLedgerFilter] = useState<'ALL' | 'PLUS' | 'MINUS'>('ALL');
+  const [ledgerMonthFilter, setLedgerMonthFilter] = useState<string>('ALL');
+  const [ledgerSearch, setLedgerSearch] = useState<string>('');
 
   const symbol = activeCompany?.currency_symbol || '₹';
   const activeUnit = businessUnits.find((u) => String(u.id) === String(activeUnitId));
@@ -764,15 +766,54 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
       </div>
 
       {/* Salary, Advance & Expense Requests Hub */}
+      {(() => {
+        const reqMonths = Array.from(new Set(visibleRequests.map((r: any) => String(r.request_date || r.created_at || '').slice(0, 7)).filter((m: string) => m.length === 7))).sort().reverse();
+        const filteredHubRequests = visibleRequests.filter((r: any) => {
+          const mStr = String(r.request_date || r.created_at || '').slice(0, 7);
+          if (ledgerMonthFilter && ledgerMonthFilter !== 'ALL' && mStr && mStr !== ledgerMonthFilter) return false;
+          const q = (ledgerSearch || '').trim().toLowerCase();
+          if (!q) return true;
+          const workerNames = Array.isArray(r.line_items) ? r.line_items.map((x: any) => x.worker_name || x.name || '').join(' ') : '';
+          const hay = `${r.request_no || ''} ${r.title || ''} ${r.unit_name || ''} ${r.status || ''} ${r.notes || ''} ${workerNames}`.toLowerCase();
+          return hay.includes(q);
+        });
+        const hubTotalAmt = filteredHubRequests.reduce((acc: number, r: any) => acc + Number(r.amount || 0), 0);
+        return (
       <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '16px', marginBottom: '20px' }}>
-        <h2 style={{ margin: '0 0 12px 0', fontSize: '16px', color: '#1e293b' }}>
-          Salary Sheets, Worker Advances &amp; Head Office Treasury Approvals ({visibleRequests.length})
-        </h2>
-        {visibleRequests.length === 0 ? (
-          <p style={{ margin: 0, fontSize: '13px', color: '#64748b' }}>No salary or expense requests yet.</p>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: '16px', color: '#1e293b' }}>
+              Salary Sheets, Worker Advances &amp; Head Office Treasury Approvals ({filteredHubRequests.length})
+            </h2>
+            <div style={{ fontSize: '12px', color: '#0284c7', fontWeight: 700, marginTop: '2px' }}>
+              Filtered Total: {symbol} {hubTotalAmt.toFixed(2)}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <select
+              value={ledgerMonthFilter || 'ALL'}
+              onChange={(e) => setLedgerMonthFilter(e.target.value)}
+              style={{ padding: '6px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', background: '#f8fafc' }}
+            >
+              <option value="ALL">All Months</option>
+              {reqMonths.map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
+            <input
+              type="text"
+              placeholder="Search REQ#, worker, month..."
+              value={ledgerSearch || ''}
+              onChange={(e) => setLedgerSearch(e.target.value)}
+              style={{ padding: '6px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', width: '210px' }}
+            />
+          </div>
+        </div>
+        {filteredHubRequests.length === 0 ? (
+          <p style={{ margin: 0, fontSize: '13px', color: '#64748b' }}>No matching salary or expense requests found.</p>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            {visibleRequests.map((r) => {
+            {filteredHubRequests.map((r) => {
               const hasWorkerRows = Array.isArray(r.line_items) && r.line_items.length > 0;
               const curMode = resolveModes[r.id] || { mode: 'FUND_UNIT_BANK' as const, bankId: String(banks[0]?.id || '') };
               const bankSum = hasWorkerRows
@@ -931,6 +972,8 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
           </div>
         )}
       </div>
+
+      ); })()}
 
       {/* Division Petty Cash & Counter Voucher Ledger */}
       <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '16px' }}>

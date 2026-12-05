@@ -56,11 +56,30 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     ...glEntries.map((g) => g.account).filter(Boolean),
   ]));
 
-  const displayedGlEntries = glEntries.filter((g) => {
+  const filteredRawEntries = glEntries.filter((g) => {
     const q = glSearchText.trim().toLowerCase();
     if (!q) return true;
     return `${g.posting_date} ${g.voucher_type} ${g.voucher_no} ${g.account} ${g.party || ''}`.toLowerCase().includes(q);
   });
+
+  const chronoEntries = [...filteredRawEntries].sort(
+    (a, b) => String(a.posting_date || '').localeCompare(String(b.posting_date || '')) || (Number(a.id || 0) - Number(b.id || 0))
+  );
+  let calcDebit = 0;
+  let calcCredit = 0;
+  let calcRunning = 0;
+  const chronoWithBal = chronoEntries.map((row) => {
+    const dr = Number(row.debit || 0);
+    const cr = Number(row.credit || 0);
+    calcDebit += dr;
+    calcCredit += cr;
+    calcRunning += (dr - cr);
+    return { ...row, balance: Number(calcRunning.toFixed(2)) };
+  });
+  const displayedGlEntries = [...chronoWithBal].reverse();
+  const effectiveDebit = glEntries.length > 0 ? calcDebit : totalDebit;
+  const effectiveCredit = glEntries.length > 0 ? calcCredit : totalCredit;
+  const effectiveClosing = glEntries.length > 0 ? calcRunning : closingBalance;
 
   return (
     <div>
@@ -200,19 +219,19 @@ export const AccountsTab: FC<AccountsTabProps> = ({
         <div style={{ background: '#fff', padding: '16px 20px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
           <span style={{ fontSize: '12px', color: '#64748b', fontWeight: '600' }}>Total Debits</span>
           <h3 style={{ margin: '6px 0 0 0', fontSize: '20px', color: '#0f172a' }}>
-            {symbol} {totalDebit.toFixed(2)}
+            {symbol} {effectiveDebit.toFixed(2)}
           </h3>
         </div>
         <div style={{ background: '#fff', padding: '16px 20px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
           <span style={{ fontSize: '12px', color: '#64748b', fontWeight: '600' }}>Total Credits</span>
           <h3 style={{ margin: '6px 0 0 0', fontSize: '20px', color: '#0f172a' }}>
-            {symbol} {totalCredit.toFixed(2)}
+            {symbol} {effectiveCredit.toFixed(2)}
           </h3>
         </div>
         <div style={{ background: '#fff', padding: '16px 20px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
           <span style={{ fontSize: '12px', color: '#64748b', fontWeight: '600' }}>Statement Closing Balance</span>
           <h3 style={{ margin: '6px 0 0 0', fontSize: '20px', color: '#0284c7' }}>
-            {symbol} {Math.abs(closingBalance).toFixed(2)} {closingBalance >= 0 ? 'Dr' : 'Cr'}
+            {symbol} {Math.abs(effectiveClosing).toFixed(2)} {effectiveClosing >= 0 ? 'Dr' : 'Cr'}
           </h3>
         </div>
       </div>

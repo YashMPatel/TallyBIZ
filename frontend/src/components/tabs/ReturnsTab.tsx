@@ -581,7 +581,9 @@ export default function ReturnsTab({ glEntries = [], onOpenGeneralLedger }: Retu
         const allEntities = Array.from(entitySet).sort();
 
         const q = ledgerSearch.trim().toLowerCase();
+        const isNonPartyAcc = (acc: string) => /^(Bank\s*-|Bank Account|Cash Account|Output GST|Input GST|Sales Income|Cost of Goods Sold|Freight|Salary|Wages|Petty Cash)/i.test(String(acc || '').trim());
         const filteredGL = glEntries.filter((g: any) => {
+          if (isNonPartyAcc(g.account) && !g.party) return false;
           if (ledgerEntityFilter !== 'all') {
             // GL tags the party on income/GST/purchase rows too; only personal accounts carry the outstanding.
             const matchParty = String(g.party || '') === ledgerEntityFilter && PERSONAL_ACCOUNT_RE.test(String(g.account || ''));
@@ -650,7 +652,7 @@ export default function ReturnsTab({ glEntries = [], onOpenGeneralLedger }: Retu
                   style={{ width: '100%', padding: 7, borderRadius: 6, border: '1px solid #cbd5e1', marginTop: 3 }}
                 >
                   <option value="all">All Parties, Partners &amp; Accounts</option>
-                  {allEntities.map((ent) => (
+                  {allEntities.filter((ent) => !isNonPartyAcc(ent)).map((ent) => (
                     <option key={ent} value={ent}>{ent}</option>
                   ))}
                 </select>
