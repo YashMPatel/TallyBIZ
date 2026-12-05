@@ -275,16 +275,15 @@ function MainERPApp() {
         if (user?.id) params.append('user_id', String(user.id));
         if (user?.username) params.append('username', user.username);
 
-        const res = await fetch(`${API_BASE}/accounts/companies/?${params.toString()}`);
+        const token = localStorage.getItem('access_token');
+        const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+        const res = await fetch(`${API_BASE}/accounts/companies/?${params.toString()}`, { headers });
         if (res.ok) {
           const data = await res.json();
           const compList = Array.isArray(data) ? data : (data.results || []);
           setCompanies(compList);
 
-          // Single company user hoy to direct te j company lock kari do
-          if (compList.length === 1) {
-            handleCompanyChange(compList[0]);
-          } else if (compList.length > 1) {
+          if (compList.length >= 1) {
             // Refresh activeCompany with latest address/gstin/bank_details from API
             setActiveCompany((prev: any) => {
               if (!prev) return null;
@@ -1116,7 +1115,10 @@ function MainERPApp() {
             try {
               const token = localStorage.getItem('access_token');
               const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-              const r = await fetch('/api/accounts/manage/company/list/', { headers });
+              const params = new URLSearchParams();
+              if (user?.id) params.append('user_id', String(user.id));
+              if (user?.username) params.append('username', user.username);
+              const r = await fetch(`${API_BASE}/accounts/companies/?${params.toString()}`, { headers });
               if (r.ok) {
                 const list = await r.json();
                 setCompanies(Array.isArray(list) ? list : []);

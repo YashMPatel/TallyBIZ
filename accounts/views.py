@@ -54,6 +54,21 @@ def _resolve_gateway_user(request):
             return auth_res[0]
     except Exception:
         pass
+    try:
+        from django.contrib.auth import get_user_model
+        UserModel = get_user_model()
+        uid = request.GET.get('user_id') or request.data.get('user_id')
+        uname = request.GET.get('username') or request.data.get('username')
+        if uid:
+            u_obj = UserModel.objects.filter(id=uid).first()
+            if u_obj:
+                return u_obj
+        if uname:
+            u_obj = UserModel.objects.filter(username__iexact=str(uname).strip()).first()
+            if u_obj:
+                return u_obj
+    except Exception:
+        pass
     return None
 
 
@@ -144,17 +159,41 @@ class BusinessUnitListCreateAPIView(APIView):
         return Response({'id': u.id, 'code': u.code, 'name': u.name, 'unit_type': u.unit_type}, status=status.HTTP_201_CREATED)
 
 class AccountsCompanyListView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
 
     def get(self, request):
         req_user = _resolve_gateway_user(request)
-        if req_user and not req_user.is_superuser:
+        if req_user:
+            from django.db.models import Q
             prof = getattr(req_user, 'profile', None)
+            allowed_ids = set()
+            allowed_names = set()
             if prof and prof.company_id:
-                companies = AccountsCompany.objects.filter(id=prof.company_id).order_by('id')
+                allowed_ids.add(prof.company_id)
+                if getattr(prof.company, 'name', None):
+                    allowed_names.add(prof.company.name.strip())
+            try:
+                from core_org.models import UserCompanyAccess, OrgUserProfile
+                for acc in UserCompanyAccess.objects.filter(user=req_user).select_related('company'):
+                    if acc.company and acc.company.name:
+                        allowed_names.add(acc.company.name.strip())
+                org_p = OrgUserProfile.objects.filter(user=req_user).select_related('active_company').first()
+                if org_p and org_p.active_company and org_p.active_company.name:
+                    allowed_names.add(org_p.active_company.name.strip())
+            except Exception:
+                pass
+            q_filter = Q()
+            if allowed_ids:
+                q_filter |= Q(id__in=allowed_ids)
+            for nm in allowed_names:
+                q_filter |= Q(name__iexact=nm)
+            if allowed_ids or allowed_names:
+                companies = AccountsCompany.objects.filter(q_filter).order_by('id')
             else:
                 companies = AccountsCompany.objects.none()
         else:
-            companies = AccountsCompany.objects.all().order_by('id')
+            companies = AccountsCompany.objects.none()
         seen_names = set()
         unique_companies = []
         for c in companies:
@@ -184,6 +223,24 @@ class AccountsCompanySwitchView(APIView):
         company_id = request.data.get('company_id')
         try:
             company = AccountsCompany.objects.get(id=company_id)
+            req_user = _resolve_gateway_user(request)
+            if req_user:
+                prof = UserProfile.objects.filter(user=req_user).first()
+                if prof:
+                    prof.company = company
+                    # Check company-specific role in UserCompanyAccess so Admin in Company B is never locked by Company A's unit
+                    try:
+                        from core_org.models import UserCompanyAccess
+                        uca = UserCompanyAccess.objects.filter(user=req_user, company__name__iexact=company.name).first()
+                        if uca and uca.role == 'ADMIN':
+                            prof.role = 'ADMIN'
+                            prof.assigned_unit = None
+                        elif prof.assigned_unit and prof.assigned_unit.company_id != company.id:
+                            prof.assigned_unit = None
+                    except Exception:
+                        if prof.assigned_unit and prof.assigned_unit.company_id != company.id:
+                            prof.assigned_unit = None
+                    prof.save()
             sym = getattr(company, 'currency_symbol', '$' if 'CAD' in company.name or 'USD' in company.name else '₹')
             cur = getattr(company, 'default_currency', 'CAD' if 'CAD' in company.name else 'INR')
             return Response({
@@ -1113,10 +1170,38 @@ class FrontendCompanyCreateView(APIView):
         user_payload = None
         if req_user:
             prof, _ = UserProfile.objects.get_or_create(user=req_user)
+            prev_company = prof.company
             prof.role = 'ADMIN'
             prof.company = company
+            prof.assigned_unit = None
             prof.is_approved = True
             prof.save()
+            try:
+                from core_org.models import Company as OrgCompany, UserCompanyAccess, OrgUserProfile
+                for c_obj in (prev_company, company):
+                    if c_obj and getattr(c_obj, 'name', None):
+                        org_c, _ = OrgCompany.objects.get_or_create(
+                            name=c_obj.name,
+                            defaults={
+                                'currency': getattr(c_obj, 'default_currency', 'INR') or 'INR',
+                                'currency_symbol': getattr(c_obj, 'currency_symbol', '₹') or '₹',
+                                'country': getattr(c_obj, 'country', 'India') or 'India',
+                                'address': getattr(c_obj, 'address', '') or '',
+                                'gstin': getattr(c_obj, 'tax_id', '') or '',
+                            }
+                        )
+                        UserCompanyAccess.objects.update_or_create(
+                            user=req_user,
+                            company=org_c,
+                            defaults={'role': 'ADMIN'}
+                        )
+                        if c_obj.id == company.id:
+                            org_p, _ = OrgUserProfile.objects.get_or_create(user=req_user)
+                            org_p.active_company = org_c
+                            org_p.is_approved = True
+                            org_p.save()
+            except Exception:
+                pass
             user_payload = {
                 'id': req_user.id,
                 'username': req_user.username,

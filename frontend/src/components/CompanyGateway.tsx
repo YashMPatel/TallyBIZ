@@ -22,14 +22,40 @@ interface CompanyGatewayProps {
 }
 
 export const CompanyGateway: React.FC<CompanyGatewayProps> = ({
-  companies,
+  companies: propCompanies,
   onSelectCompany,
   onQuit,
   userName,
   onCompanyCreated,
   onRefreshCompanies,
 }) => {
+  const [companies, setCompanies] = useState<Company[]>(propCompanies || []);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
+
+  useEffect(() => {
+    if (propCompanies && propCompanies.length > 0) {
+      setCompanies(propCompanies);
+    }
+  }, [propCompanies]);
+
+  const fetchLiveCompanies = async () => {
+    try {
+      const rawUser = localStorage.getItem('user_data') || localStorage.getItem('rbac_user');
+      const uObj = rawUser ? JSON.parse(rawUser) : null;
+      const token = localStorage.getItem('access_token');
+      const params = new URLSearchParams();
+      if (uObj?.id) params.append('user_id', String(uObj.id));
+      if (uObj?.username) params.append('username', uObj.username);
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`/api/accounts/companies/?${params.toString()}`, { headers });
+      if (res.ok) {
+        const list = await res.json();
+        if (Array.isArray(list)) {
+          setCompanies(list);
+        }
+      }
+    } catch {}
+  };
   const [showCreateForm, setShowCreateForm] = useState<boolean>(false);
   const [compName, setCompName] = useState('');
   const [country, setCountry] = useState('India');
@@ -49,6 +75,13 @@ export const CompanyGateway: React.FC<CompanyGatewayProps> = ({
     }
   })();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    fetchLiveCompanies();
+    if (onRefreshCompanies) {
+      onRefreshCompanies();
+    }
+  }, []);
 
   useEffect(() => {
     if (companies.length > 0) {

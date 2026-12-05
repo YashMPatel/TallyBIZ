@@ -9,7 +9,7 @@ from django.contrib import admin
 from django.urls import path, include
 
 urlpatterns = [
-    path('api/accounts/companies/', CompanyListView.as_view()),
+    path('api/accounts/companies/', AccountsCompanyListView.as_view()),
     path('api/accounts/users/invite-link/', RBACInviteLinkView.as_view()),
     path('api/accounts/users/create-staff/', RBACCreateStaffView.as_view()),
     path('api/accounts/users/pending/', RBACUserManagementView.as_view()),

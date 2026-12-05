@@ -35,7 +35,9 @@ export const CompanySwitcher: React.FC<CompanySwitcherProps> = ({ onCompanyChang
         if (user?.id) params.append('user_id', String(user.id));
         if (user?.username) params.append('username', user.username);
 
-        const res = await fetch(`${API_BASE}/accounts/companies/?${params.toString()}`);
+        const token = localStorage.getItem('access_token');
+        const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+        const res = await fetch(`${API_BASE}/accounts/companies/?${params.toString()}`, { headers });
         if (res.ok) {
           const data = await res.json();
           const list: Company[] = Array.isArray(data) ? data : (data.results || []);
