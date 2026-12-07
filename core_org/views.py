@@ -341,6 +341,12 @@ def forgot_password(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    if not (getattr(settings, 'EMAIL_HOST', '') and getattr(settings, 'EMAIL_HOST_USER', '')):
+        return Response(
+            {'error': 'Password reset by email is not set up yet. Please ask your Company Admin to reset it.'},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
     alphabet = string.ascii_letters + string.digits
     temp_pw = 'TB@' + ''.join(secrets.choice(alphabet) for _ in range(7))
     user.set_password(temp_pw)
@@ -349,7 +355,6 @@ def forgot_password(request):
     parts = recipient.split('@')
     masked_email = (parts[0][:2] + '***@' + parts[1]) if len(parts[0]) > 2 else ('***@' + parts[1])
 
-    smtp_configured = bool(getattr(settings, 'EMAIL_HOST', '') and getattr(settings, 'EMAIL_HOST_USER', ''))
     try:
         send_mail(
             subject='TallyBIZ ERP — Temporary Password Reset',
@@ -361,7 +366,7 @@ def forgot_password(request):
                 f"Please sign in using this temporary password and change it immediately from your User Profile.\n\n"
                 f"— TallyBIZ Security"
             ),
-            from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@tallybiz.yantresh.com'),
+            from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[recipient],
             fail_silently=False,
         )
@@ -371,9 +376,4 @@ def forgot_password(request):
             status=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
-    if smtp_configured:
-        return Response({'message': f'Temporary password sent to your registered email ({masked_email}).'}, status=status.HTTP_200_OK)
-    return Response({
-        'message': f'Temporary password generated for {masked_email} (Email SMTP not yet configured on server — check server console or use temporary password below):',
-        'temp_password_preview': temp_pw,
-    }, status=status.HTTP_200_OK)
+    return Response({'message': f'Temporary password sent to your registered email ({masked_email}).'}, status=status.HTTP_200_OK)
