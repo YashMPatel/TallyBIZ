@@ -89,22 +89,11 @@ def _get_authenticated_user(request):
     raw_req = getattr(request, '_request', None)
     if raw_req and getattr(raw_req, 'user', None) and raw_req.user.is_authenticated:
         return raw_req.user
-    uid = request.headers.get('X-User-ID') or request.META.get('HTTP_X_USER_ID')
-    uname = request.headers.get('X-Username') or request.META.get('HTTP_X_USERNAME')
-    if uid:
-        u = User.objects.filter(id=uid).first()
-        if u:
-            return u
-    if uname:
-        u = User.objects.filter(username__iexact=uname).first()
-        if u:
-            return u
     return None
 
 
 # 3. User Profile API
 @api_view(['GET', 'PUT'])
-@permission_classes([permissions.AllowAny])
 def user_profile(request):
     user = _get_authenticated_user(request)
     if not user:
@@ -196,7 +185,6 @@ def user_profile(request):
 
 # 4. Change Password API
 @api_view(['POST'])
-@permission_classes([permissions.AllowAny])
 def change_password(request):
     user = _get_authenticated_user(request)
     if not user:
