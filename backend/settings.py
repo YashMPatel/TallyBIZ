@@ -180,7 +180,7 @@ EMAIL_PORT = int(_os.environ.get('EMAIL_PORT', '587'))
 EMAIL_USE_TLS = _os.environ.get('EMAIL_USE_TLS', 'True').lower() in ('true', '1', 'yes')
 EMAIL_HOST_USER = _os.environ.get('EMAIL_HOST_USER', '')
 EMAIL_HOST_PASSWORD = _os.environ.get('EMAIL_HOST_PASSWORD', '')
-DEFAULT_FROM_EMAIL = _os.environ.get('DEFAULT_FROM_EMAIL', EMAIL_HOST_USER)
+DEFAULT_FROM_EMAIL = _os.environ.get('DEFAULT_FROM_EMAIL') or EMAIL_HOST_USER
 if EMAIL_HOST and EMAIL_HOST_USER:
     EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 else:

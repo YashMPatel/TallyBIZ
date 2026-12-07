@@ -46,6 +46,12 @@ services:
       POSTGRES_DB: tallybiz
       POSTGRES_USER: tallybiz
       POSTGRES_PASSWORD: ${TALLYBIZ_DB_PASSWORD}
+      # Optional SMTP for forgot-password emails; reset by email is refused while EMAIL_HOST is empty.
+      EMAIL_HOST: ${EMAIL_HOST:-}
+      EMAIL_PORT: ${EMAIL_PORT:-587}
+      EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
+      EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
+      DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-}
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
