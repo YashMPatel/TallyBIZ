@@ -54,21 +54,6 @@ def _resolve_gateway_user(request):
             return auth_res[0]
     except Exception:
         pass
-    try:
-        from django.contrib.auth import get_user_model
-        UserModel = get_user_model()
-        uid = request.GET.get('user_id') or request.data.get('user_id')
-        uname = request.GET.get('username') or request.data.get('username')
-        if uid:
-            u_obj = UserModel.objects.filter(id=uid).first()
-            if u_obj:
-                return u_obj
-        if uname:
-            u_obj = UserModel.objects.filter(username__iexact=str(uname).strip()).first()
-            if u_obj:
-                return u_obj
-    except Exception:
-        pass
     return None
 
 
