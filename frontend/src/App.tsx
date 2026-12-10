@@ -36,7 +36,7 @@ import { UserManagementTab } from './company_users/UserManagementTab';
 import { useTallyNavigation } from './hooks/useTallyNavigation';
 import { QuitConfirmModal } from './components/QuitConfirmModal';
 import { CompanyGateway } from './components/CompanyGateway';
-import { AppSidebar } from './components/AppSidebar';
+import { ModuleHub } from './components/ModuleHub';
 import { UnitOperationsTab } from './components/tabs/UnitOperationsTab';
 import { CapitalLoansTab } from './components/tabs/CapitalLoansTab';
 import { BankAccountsTab } from './components/tabs/BankAccountsTab';
@@ -44,7 +44,7 @@ import { BankAccountsTab } from './components/tabs/BankAccountsTab';
 function MainERPApp() {
   const { isAuthenticated, user, logout } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'selling' | 'buying' | 'customers' | 'suppliers' | 'payments' | 'stock' | 'stock-ledger' | 'production' | 'accounts' | 'ReturnsTab' | 'reports' | 'gst' | 'approvals'| 'users_management'>('selling');
+  const [activeTab, setActiveTab] = useState<'menu' | 'selling' | 'buying' | 'customers' | 'suppliers' | 'payments' | 'stock' | 'stock-ledger' | 'production' | 'accounts' | 'ReturnsTab' | 'reports' | 'gst' | 'approvals'| 'users_management' | 'petty_cash' | 'bank_accounts' | 'capital_loans'>('menu');
   const [searchQuery, setSearchQuery] = useState('');
 
   const [activeCompany, setActiveCompany] = useState<any>(() => {
@@ -615,7 +615,7 @@ function MainERPApp() {
       setActiveCompany(val);
     },
     onLogout: handleCleanLogout,
-    defaultView: 'selling',
+    defaultView: 'menu',
   });
 
   const loadData = useCallback(async (targetCompId?: string | number) => {
@@ -762,6 +762,7 @@ function MainERPApp() {
     localStorage.setItem('active_company', JSON.stringify(comp));
     localStorage.setItem('active_company_id', comp.id.toString());
     localStorage.setItem('active_company_symbol', sym);
+    setActiveTab('menu');
     void loadData(comp.id);
   };
 
@@ -1317,18 +1318,6 @@ function MainERPApp() {
 
   return (
     <div style={{ display: 'flex', height: '100vh', fontFamily: 'sans-serif', background: '#f8fafc', color: '#0f172a' }}>
-      <AppSidebar
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        user={user}
-        pendingApprovalsCount={pendingApprovalsCount}
-        activeUnitType={
-          activeUnitId === 'all'
-            ? 'ALL'
-            : (businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type || 'ALL')
-        }
-      />
-
       <main style={{ flex: 1, minWidth: 0, padding: 0, overflowY: 'auto' }}>
         <header
           className="no-print"
@@ -1336,20 +1325,42 @@ function MainERPApp() {
             position: 'sticky', top: 0, left: 0, right: 0, zIndex: 100, display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 24px', background: '#ffffff', borderBottom: '1px solid #e2e8f0', boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <button
               type="button"
               onClick={handleStepBack}
-              title="Back (Esc)"
-              style={{display: 'flex', alignItems: 'center', justifyContent: 'center', width: '30px',
-                height: '30px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#f8fafc',
-                color: '#334155', cursor: 'pointer', fontWeight: 'bold', fontSize: '15px'
+              title={activeTab === 'menu' ? 'Back to Company Gateway (Esc)' : 'Back to Module Menu (Esc)'}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '5px 11px',
+                borderRadius: '6px',
+                border: '1px solid #93c5fd',
+                background: '#eff6ff',
+                color: '#1d4ed8',
+                cursor: 'pointer',
+                fontWeight: 700,
+                fontSize: '12.5px',
               }}
             >
-              ←
+              <span>←</span>
+              <span>{activeTab === 'menu' ? 'Companies' : 'Menu'}</span>
+              <span
+                style={{
+                  fontSize: '10px',
+                  background: '#dbeafe',
+                  color: '#1e40af',
+                  padding: '1px 5px',
+                  borderRadius: '4px',
+                  fontWeight: 800,
+                }}
+              >
+                Esc
+              </span>
             </button>
-            <span style={{ fontSize: '15px', fontWeight: 'bold', color: '#0f172a' }}>
-              {activeTab.toUpperCase().replace('-', ' ')}
+            <span style={{ fontSize: '15px', fontWeight: 800, color: '#0f172a', letterSpacing: '0.3px' }}>
+              {activeTab === 'menu' ? 'GATEWAY MENU' : activeTab.toUpperCase().replace(/[-_]/g, ' ')}
             </span>
           </div>
 
@@ -1377,7 +1388,16 @@ function MainERPApp() {
                     </div>
                   )}
 
-                  {activeCompany && businessUnits.length > 0 && isAdminOrHO && (
+                  {activeCompany && businessUnits.length > 0 && isAdminOrHO && activeTab !== 'menu' && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#f1f5f9', border: '1px solid #cbd5e1', padding: '5px 10px', borderRadius: '6px' }}>
+                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#475569' }}>DIVISION:</span>
+                      <span style={{ fontSize: '12px', fontWeight: 700, color: '#0f172a' }}>
+                        {activeUnitId === 'all' ? 'All Divisions (Consolidated)' : (assignedUnitObj?.name || 'All Divisions')}
+                      </span>
+                    </div>
+                  )}
+
+                  {activeCompany && businessUnits.length > 0 && isAdminOrHO && activeTab === 'menu' && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#eff6ff', border: '1px solid #93c5fd', padding: '5px 10px', borderRadius: '6px' }}>
                 <span style={{ fontSize: '11px', fontWeight: 700, color: '#1d4ed8' }}>DIVISION:</span>
                 <select
@@ -1386,14 +1406,6 @@ function MainERPApp() {
                     const val = e.target.value;
                     localStorage.setItem('active_unit_id', val);
                     setActiveUnitId(val);
-                    const picked = businessUnits.find((u: any) => String(u.id) === String(val));
-                    if (picked?.unit_type === 'MANUFACTURING') {
-                      setActiveTab('production');
-                    } else if (picked?.unit_type === 'TRADING') {
-                      setActiveTab('selling');
-                    } else if (picked?.unit_type === 'HO') {
-                      setActiveTab('payments');
-                    }
                     if (activeCompany?.id) {
                       fetch(`${API_BASE}/accounts/bank-accounts/?company_id=${activeCompany.id}&unit_id=${val}`)
                         .then((r) => (r.ok ? r.json() : []))
@@ -1407,9 +1419,7 @@ function MainERPApp() {
                   {(uAny.is_superuser || uAny.is_staff || rUpper === 'ADMIN' || rUpper === 'SUPERADMIN') && (
                     <option value="all">All Divisions (Consolidated)</option>
                   )}
-                  {businessUnits
-                    
-                    .map((u: any) => (
+                  {businessUnits.map((u: any) => (
                     <option key={u.id} value={String(u.id)}>
                       {u.name}
                     </option>
@@ -1794,7 +1804,7 @@ function MainERPApp() {
               </div>
             )}
 
-            {activeCompany && (
+            {activeCompany && activeTab === 'menu' && (
               <div
                 onClick={() => {
                   if (!isAdminOrHO) return;
@@ -1884,7 +1894,22 @@ function MainERPApp() {
             </div>
           )}
 
-          {activeTab === 'selling' && (activeUnitId === 'all' || unitsLoaded) && (
+          {activeTab === 'menu' && (
+          <ModuleHub
+            onSelectModule={(tab) => setActiveTab(tab)}
+            onBackToCompanies={handleStepBack}
+            user={user}
+            activeCompany={activeCompany}
+            pendingApprovalsCount={pendingApprovalsCount}
+            activeUnitType={
+              activeUnitId === 'all'
+                ? 'ALL'
+                : (businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type || 'ALL')
+            }
+          />
+        )}
+
+        {activeTab === 'selling' && (activeUnitId === 'all' || unitsLoaded) && (
             <SellingTab
                 businessUnits={businessUnits}
               user={user}
