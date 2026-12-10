@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
@@ -19,6 +19,13 @@ function createMainWindow() {
       nodeIntegration: false,
       preload: path.join(__dirname, 'preload.cjs'),
     },
+  });
+
+  win.on('page-title-updated', (_event, title) => {
+    const clean = (title || '').trim();
+    if (clean && clean !== 'TallyBIZ ERP') {
+      clipboard.writeText(clean.replace(/[<>:"/\\|?*]+/g, '_'));
+    }
   });
 
   // Ensure Print / Save PDF & blob downloads always default to the active document title (with Party Name)
