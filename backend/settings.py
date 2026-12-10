@@ -73,6 +73,7 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'backend.tenant_db.CompanyTenantMiddleware',
     'backend.rbac_middleware.RBACPermissionMiddleware',
 ]
 
@@ -113,6 +114,8 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'backend.wsgi.application'
+
+DATABASE_ROUTERS = ['backend.tenant_db.CompanyTenantRouter']
 
 
 # Database
@@ -220,3 +223,5 @@ CORS_ALLOW_HEADERS = list(default_headers) + [
     'x-user-id',
     'x-username',
 ]
+
+CORS_ALLOW_HEADERS = ["accept", "accept-encoding", "authorization", "content-type", "dnt", "origin", "user-agent", "x-csrftoken", "x-requested-with", "x-user-role", "x-user-id", "x-username", "x-company-id", "x-unit-id"]

@@ -1,4 +1,5 @@
 import { printSlipsA4ThreePerPage, numberToIndianRupeesWords } from "../../utils/slipPrintHelper";
+import { enqueueOfflineVoucher, isNetworkFailure } from '../../db/offlineSyncEngine';
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Wallet, ArrowUpCircle, ArrowDownCircle, Send, CheckCircle, XCircle,
@@ -76,10 +77,10 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
   const activeUnit = businessUnits.find((u) => String(u.id) === String(activeUnitId));
   const isHOorAll = activeUnitId === 'all' || activeUnit?.unit_type === 'HO';
 
+  const divisionUnits = businessUnits.filter((u) => u.unit_type !== 'HO');
   const getDefaultUnitId = () => {
-    if (activeUnitId !== 'all') return String(activeUnitId);
-    const nonHo = businessUnits.find((u) => u.unit_type !== 'HO');
-    return String(nonHo?.id || businessUnits[0]?.id || '');
+    if (activeUnitId !== 'all' && activeUnit?.unit_type !== 'HO') return String(activeUnitId);
+    return String(divisionUnits[0]?.id || businessUnits[0]?.id || '');
   };
 
   const formatBankLabel = (bk: any) => {
@@ -241,7 +242,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
   // --- Modal 2: Expense / Worker Advance / Top-Up ---
   const [showExpenseModal, setShowExpenseModal] = useState(false);
   const [expCategory, setExpCategory] = useState<string>(EXPENSE_CATEGORIES[0]);
-  const [expMode, setExpMode] = useState<'COUNTER_RECEIPT' | 'HO_REQUEST'>('COUNTER_RECEIPT');
+  const [expMode, setExpMode] = useState<'COUNTER_RECEIPT' | 'UNIT_BANK_DIRECT' | 'HO_REQUEST'>('COUNTER_RECEIPT');
   const [expUnitId, setExpUnitId] = useState<string>('');
   const [expDate, setExpDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [expPayee, setExpPayee] = useState('');
@@ -290,7 +291,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     } catch (e) {
       setErr(getErrorMessage(e));
     }
-  }, [activeCompany?.id]);
+  }, [activeCompany?.id, activeUnitId]);
 
   useEffect(() => {
     void loadAll();
@@ -350,8 +351,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     setShowSalaryModal(true);
   };
 
-  const handleSubmitSalary = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitSalarySheet = async (payDirectFromUnitBank: boolean) => {
     setErr('');
     try {
       const cleanRows = salaryRows
@@ -412,37 +412,65 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
         seenWorkers.add(key);
       }
       const totalSal = cleanRows.reduce((s, r) => s + r.amount, 0);
-      const isEdit = editingSalaryReqId !== null;
+      const isEdit = editingSalaryReqId !== null && !payDirectFromUnitBank;
       const url = isEdit
         ? `${API_BASE}/accounts/requests/${editingSalaryReqId}/?company_id=${activeCompany.id}`
         : `${API_BASE}/accounts/requests/?company_id=${activeCompany.id}`;
-      const res = await fetch(url, {
-        method: isEdit ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          from_unit_id: salUnitId || getDefaultUnitId(),
-          request_type: 'SALARY',
-          title: salTitle.trim() || 'Worker Salary & Wages Sheet',
-          details: salDetails,
-          line_items: cleanRows,
-          amount: totalSal,
-          requested_by: user?.username || 'Division Staff',
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to save salary sheet');
-      setShowSalaryModal(false);
-      setEditingSalaryReqId(null);
-      setMsg(
-        isEdit
-          ? `Salary Sheet ${data.request_no || editingSalaryReqNo} updated & saved!`
-          : `Salary Request ${data.request_no} sent to Head Office with live notification!`
-      );
-      await loadAll();
-      if (onRefreshGlobal) onRefreshGlobal();
+      const method = isEdit ? 'PUT' : 'POST';
+      const salPayload = {
+        from_unit_id: salUnitId || getDefaultUnitId(),
+        request_type: 'SALARY',
+        title: salTitle.trim() || 'Worker Salary & Wages Sheet',
+        details: salDetails,
+        line_items: cleanRows,
+        amount: totalSal,
+        pay_directly_from_unit_bank: payDirectFromUnitBank,
+        requested_by: user?.username || 'Division Staff',
+      };
+      try {
+        const res = await fetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(salPayload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to save salary sheet');
+        setShowSalaryModal(false);
+        setEditingSalaryReqId(null);
+        setMsg(
+          payDirectFromUnitBank
+            ? `Salary Sheet ${data.request_no} paid directly from Division Bank & ready to print slips!`
+            : isEdit
+            ? `Salary Sheet ${data.request_no || editingSalaryReqNo} updated & saved!`
+            : `Salary Request ${data.request_no} sent to Head Office with live notification!`
+        );
+        await loadAll();
+        if (onRefreshGlobal) onRefreshGlobal();
+      } catch (netErr) {
+        if (activeCompany?.id && isNetworkFailure(netErr)) {
+          const queued = await enqueueOfflineVoucher({
+            companyId: Number(activeCompany.id),
+            unitId: String(salPayload.from_unit_id || ''),
+            voucherType: 'UNIT_EXPENSE',
+            endpoint: url,
+            method,
+            payload: salPayload,
+          });
+          setShowSalaryModal(false);
+          setEditingSalaryReqId(null);
+          setMsg(`Offline: Salary Sheet queued (${queued.localRef}). Auto-syncs when online.`);
+          return;
+        }
+        throw netErr;
+      }
     } catch (e) {
       setErr(getErrorMessage(e));
     }
+  };
+
+  const handleSubmitSalary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitSalarySheet(false);
   };
 
   const openExpenseModal = () => {
@@ -465,42 +493,82 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
       const targetU = expUnitId || getDefaultUnitId();
       const isTopUp = expCategory === 'Petty Cash Credit Top-Up Request';
       if (expMode === 'COUNTER_RECEIPT' && !isTopUp) {
-        const res = await fetch(`${API_BASE}/accounts/petty-cash/?company_id=${activeCompany.id}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            unit_id: targetU,
-            txn_type: 'COUNTER_EXPENSE',
-            posting_date: expDate,
-            party_or_payee: expPayee,
-            expense_head: expCategory,
-            amount: expAmount,
-            description: `${expNotes}${expNotes ? ' • ' : ''}Payment Mode: ${expPaymentMode}`,
-            created_by: user?.username || 'Division Staff',
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to record counter receipt');
-        setShowExpenseModal(false);
-        setMsg(`Voucher ${data.voucher_no} (${expCategory}) settled & synced with HO!`);
+        const expUrl = `${API_BASE}/accounts/petty-cash/?company_id=${activeCompany.id}`;
+        const expPayload = {
+          unit_id: targetU,
+          txn_type: 'COUNTER_EXPENSE',
+          posting_date: expDate,
+          party_or_payee: expPayee,
+          expense_head: expCategory,
+          amount: expAmount,
+          description: `${expNotes}${expNotes ? ' • ' : ''}Payment Mode: ${expPaymentMode}`,
+          created_by: user?.username || 'Division Staff',
+        };
+        try {
+          const res = await fetch(expUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(expPayload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to record counter receipt');
+          setShowExpenseModal(false);
+          setMsg(`Voucher ${data.voucher_no} (${expCategory}) settled & synced with HO!`);
+        } catch (netErr) {
+          if (activeCompany?.id && isNetworkFailure(netErr)) {
+            const queued = await enqueueOfflineVoucher({
+              companyId: Number(activeCompany.id),
+              unitId: String(targetU || ''),
+              voucherType: 'UNIT_EXPENSE',
+              endpoint: expUrl,
+              method: 'POST',
+              payload: expPayload,
+            });
+            setShowExpenseModal(false);
+            setMsg(`Offline: Counter expense queued (${queued.localRef}). Auto-syncs when online.`);
+            return;
+          }
+          throw netErr;
+        }
       } else {
-        const res = await fetch(`${API_BASE}/accounts/requests/?company_id=${activeCompany.id}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            from_unit_id: targetU,
-            request_type: isTopUp ? 'PETTY_TOPUP' : 'EXPENSE',
-            title: isTopUp ? 'Petty Cash Credit Top-Up Request' : `${expCategory}${expPayee ? ` - ${expPayee}` : ''}`,
-            details: expNotes,
-            line_items: expPayee ? [{ worker_name: expPayee, payout_mode: expPaymentMode === 'CASH' ? 'CASH' : 'BANK', amount: Number(expAmount || 0) }] : [],
-            amount: Number(expAmount || 0),
-            requested_by: user?.username || 'Division Staff',
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to send request to HO');
-        setShowExpenseModal(false);
-        setMsg(`Request ${data.request_no} sent to Head Office!`);
+        const isDirectBank = (expMode as string) === 'UNIT_BANK_DIRECT' && !isTopUp;
+        const reqUrl = `${API_BASE}/accounts/requests/?company_id=${activeCompany.id}`;
+        const reqPayload = {
+          from_unit_id: targetU,
+          request_type: isTopUp ? 'PETTY_TOPUP' : 'EXPENSE',
+          title: isTopUp ? 'Petty Cash Credit Top-Up Request' : `${expCategory}${expPayee ? ` - ${expPayee}` : ''}`,
+          details: expNotes,
+          line_items: expPayee ? [{ worker_name: expPayee, payout_mode: expPaymentMode === 'CASH' ? 'CASH' : 'BANK', amount: Number(expAmount || 0) }] : [],
+          amount: Number(expAmount || 0),
+          pay_directly_from_unit_bank: isDirectBank,
+          requested_by: user?.username || 'Division Staff',
+        };
+        try {
+          const res = await fetch(reqUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(reqPayload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to send request to HO');
+          setShowExpenseModal(false);
+          setMsg(isDirectBank ? `Paid directly from Division Bank (${data.request_no})!` : `Request ${data.request_no} sent to Head Office!`);
+        } catch (netErr) {
+          if (activeCompany?.id && isNetworkFailure(netErr)) {
+            const queued = await enqueueOfflineVoucher({
+              companyId: Number(activeCompany.id),
+              unitId: String(targetU || ''),
+              voucherType: 'UNIT_EXPENSE',
+              endpoint: reqUrl,
+              method: 'POST',
+              payload: reqPayload,
+            });
+            setShowExpenseModal(false);
+            setMsg(`Offline: Expense request queued (${queued.localRef}). Auto-syncs when online.`);
+            return;
+          }
+          throw netErr;
+        }
       }
       await loadAll();
       if (onRefreshGlobal) onRefreshGlobal();
@@ -582,24 +650,43 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     e.preventDefault();
     setErr('');
     try {
-      const res = await fetch(`${API_BASE}/accounts/petty-cash/?company_id=${activeCompany.id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          unit_id: scrapUnitId || getDefaultUnitId(),
-          txn_type: 'SCRAP_INCOME',
-          posting_date: scrapDate,
-          party_or_payee: scrapBuyer,
-          expense_head: 'Scrap / Waste Cash Received (+)',
-          amount: scrapAmount,
-          description: scrapDesc,
-          created_by: user?.username || 'Division Staff',
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to record scrap cash');
-      setShowScrapModal(false);
-      setMsg(`Scrap Cash Voucher ${data.voucher_no} added (+) to unit counter!`);
+      const scrapUrl = `${API_BASE}/accounts/petty-cash/?company_id=${activeCompany.id}`;
+      const scrapPayload = {
+        unit_id: scrapUnitId || getDefaultUnitId(),
+        txn_type: 'SCRAP_INCOME',
+        posting_date: scrapDate,
+        party_or_payee: scrapBuyer,
+        expense_head: 'Scrap / Waste Cash Received (+)',
+        amount: scrapAmount,
+        description: scrapDesc,
+        created_by: user?.username || 'Division Staff',
+      };
+      try {
+        const res = await fetch(scrapUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(scrapPayload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to record scrap cash');
+        setShowScrapModal(false);
+        setMsg(`Scrap Cash Voucher ${data.voucher_no} added (+) to unit counter!`);
+      } catch (netErr) {
+        if (activeCompany?.id && isNetworkFailure(netErr)) {
+          const queued = await enqueueOfflineVoucher({
+            companyId: Number(activeCompany.id),
+            unitId: String(scrapPayload.unit_id || ''),
+            voucherType: 'UNIT_EXPENSE',
+            endpoint: scrapUrl,
+            method: 'POST',
+            payload: scrapPayload,
+          });
+          setShowScrapModal(false);
+          setMsg(`Offline: Scrap cash entry queued (${queued.localRef}). Auto-syncs when online.`);
+          return;
+        }
+        throw netErr;
+      }
       await loadAll();
       if (onRefreshGlobal) onRefreshGlobal();
     } catch (e) {
@@ -607,25 +694,36 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     }
   };
 
-  const handleResolveRequest = async (reqId: number, action: 'CLOSE' | 'REJECT', overrideMode?: 'FUND_UNIT_BANK' | 'BANK' | 'CASH') => {
+  const handleResolveRequest = async (
+    reqId: number,
+    action: 'APPROVE' | 'RECONFIRM' | 'PAY_AND_POST' | 'ACCEPT_CLEAR' | 'REJECT',
+    overrideMode?: 'FUND_UNIT_BANK' | 'BANK' | 'CASH',
+    customNote?: string
+  ) => {
     setErr('');
     try {
+      const tok = localStorage.getItem('access_token');
+      const roleStr = String(user?.role || '');
       const modeCfg = resolveModes[reqId] || { mode: 'FUND_UNIT_BANK', bankId: String(banks[0]?.id || '') };
       const finalMode = overrideMode || modeCfg.mode;
       const res = await fetch(`${API_BASE}/accounts/requests/${reqId}/resolve/?company_id=${activeCompany.id}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+          ...(roleStr ? { 'X-User-Role': roleStr } : {}),
+        },
         body: JSON.stringify({
           action,
           payment_mode: finalMode,
           bank_account_id: modeCfg.bankId || undefined,
-          resolved_by: user?.username || 'Head Office',
-          resolution_note: action === 'REJECT' ? 'Rejected by Head Office' : '',
+          resolved_by: user?.first_name ? `${user.first_name} ${user.last_name || ''}`.trim() : (user?.username || 'Authorized User'),
+          resolution_note: customNote !== undefined ? customNote : (action === 'REJECT' ? 'Rejected' : ''),
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Action failed');
-      setMsg(`Request ${data.request_no || ''} marked ${data.status}!`);
+      setMsg(data.message || `Request ${data.request_no || ''} updated to ${data.status}!`);
       await loadAll();
       if (onRefreshGlobal) onRefreshGlobal();
     } catch (e) {
@@ -830,10 +928,26 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                         <strong style={{ fontSize: '17px', color: '#0f172a' }}>{r.request_no}</strong>
                         <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 7px', borderRadius: '4px', background: '#e0e7ff', color: '#3730a3' }}>{r.from_unit_name}</span>
-                        <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 7px', borderRadius: '4px', background: r.status === 'OPEN' ? '#fef3c7' : r.status === 'CLOSED' ? '#dcfce7' : '#fee2e2', color: r.status === 'OPEN' ? '#92400e' : r.status === 'CLOSED' ? '#166534' : '#991b1b' }}>{r.status}</span>
+                        <span style={{
+                          fontSize: '11px', fontWeight: 700, padding: '2px 8px', borderRadius: '4px',
+                          background: r.status === 'OPEN' ? '#fef3c7' : r.status === 'APPROVED' ? '#dbeafe' : r.status === 'RECONFIRM_NEEDED' ? '#fee2e2' : r.status === 'COMPLETED_PAID' ? '#bbf7d0' : r.status === 'CLOSED' ? '#dcfce7' : '#fee2e2',
+                          color: r.status === 'OPEN' ? '#92400e' : r.status === 'APPROVED' ? '#1e40af' : r.status === 'RECONFIRM_NEEDED' ? '#b91c1c' : r.status === 'COMPLETED_PAID' ? '#14532d' : r.status === 'CLOSED' ? '#166534' : '#991b1b'
+                        }}>
+                          {r.status === 'OPEN' ? `PENDING APPROVAL (${r.current_approver_role || 'EXEC'})` : r.status === 'APPROVED' ? 'READY FOR ACCOUNTS' : r.status === 'RECONFIRM_NEEDED' ? 'RE-CONFIRM QUERY' : r.status === 'COMPLETED_PAID' ? 'PAID & GL POSTED' : r.status}
+                        </span>
+                        {r.approved_by_name && (
+                          <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 7px', borderRadius: '4px', background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0' }}>
+                            ✓ Approved by {r.approved_by_role} - {r.approved_by_name}
+                          </span>
+                        )}
                         <span style={{ fontSize: '12.5px', color: '#64748b' }}>{r.posting_date} • by {r.requested_by}</span>
                       </div>
                       <h3 style={{ margin: '5px 0 3px 0', fontSize: '15px' }}>{r.title}</h3>
+                      {r.reconfirm_note && (
+                        <div style={{ marginTop: '6px', padding: '6px 10px', background: '#fef2f2', border: '1px solid #fca5a5', borderRadius: '6px', fontSize: '12px', color: '#991c1c', fontWeight: 600 }}>
+                          ❓ Accounts Re-Confirm Query: {r.reconfirm_note}
+                        </div>
+                      )}
                       {r.details && <p style={{ margin: '0 0 6px 0', fontSize: '12px', color: '#475569' }}>{r.details}</p>}
                       {hasWorkerRows && (
                         <div style={{ fontSize: '12.5px', fontWeight: 700, color: '#334155', marginTop: '4px' }}>
@@ -887,7 +1001,28 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                             <Printer size={12} /> Print Slips
                           </button>
                         )}
-                        {isHOorAll && r.status === 'OPEN' && (
+                        {/* STEP 2: Executive / Manager / GM / CEO / CA / Owner Approval */}
+                        {isHOorAll && (r.status === 'OPEN' || r.status === 'RECONFIRM_NEEDED') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleResolveRequest(r.id, 'APPROVE')}
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#2563eb', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                            >
+                              <CheckCircle size={13} /> {r.status === 'RECONFIRM_NEEDED' ? 'Re-Confirm & Forward to Accounts' : 'Approve & Send to Accounts'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleResolveRequest(r.id, 'REJECT')}
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#ef4444', color: '#fff', border: 'none', padding: '6px 9px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                            >
+                              <XCircle size={13} />
+                            </button>
+                          </>
+                        )}
+
+                        {/* STEP 3-5: Accounts Department Payment & Auto-GL Posting + Re-Confirm Query */}
+                        {isHOorAll && r.status === 'APPROVED' && (
                           <>
                             <select
                               value={curMode.bankId}
@@ -900,34 +1035,47 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                             </select>
                             <button
                               type="button"
-                              onClick={() => void handleResolveRequest(r.id, 'CLOSE', 'FUND_UNIT_BANK')}
-                              title="Transfer funds from HO Bank to this Division's allocated Bank Account"
+                              onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK')}
                               style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#4f46e5', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
                             >
-                              <Landmark size={13} /> Fund Unit Bank
+                              <Landmark size={13} /> Fund Unit Bank &amp; Post GL
                             </button>
                             <button
                               type="button"
-                              onClick={() => void handleResolveRequest(r.id, 'CLOSE', 'BANK')}
+                              onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'BANK')}
                               style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#16a34a', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
                             >
-                              <CheckCircle size={13} /> Pay Bank
+                              <CheckCircle size={13} /> Complete Bank &amp; Post GL
                             </button>
                             <button
                               type="button"
-                              onClick={() => void handleResolveRequest(r.id, 'CLOSE', 'CASH')}
+                              onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'CASH')}
                               style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#d97706', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
                             >
-                              Cash
+                              Complete Cash &amp; Post GL
                             </button>
                             <button
                               type="button"
-                              onClick={() => void handleResolveRequest(r.id, 'REJECT')}
-                              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#ef4444', color: '#fff', border: 'none', padding: '6px 9px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                              onClick={() => {
+                                const q = window.prompt('Enter Re-confirmation question for Department / Approver:');
+                                if (q && q.trim()) void handleResolveRequest(r.id, 'RECONFIRM', undefined, q.trim());
+                              }}
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#fef2f2', color: '#b91c1c', border: '1px solid #fca5a5', padding: '6px 9px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
                             >
-                              <XCircle size={13} />
+                              ❓ Ask Re-Confirm
                             </button>
                           </>
+                        )}
+
+                        {/* STEP 6: Originating Department Acknowledges & Clears */}
+                        {r.status === 'COMPLETED_PAID' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleResolveRequest(r.id, 'ACCEPT_CLEAR')}
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#059669', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                          >
+                            <CheckCircle size={13} /> Accept &amp; Clear
+                          </button>
                         )}
                       </div>
                     </div>
@@ -1077,7 +1225,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                     disabled={!isHOorAll}
                     style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }}
                   >
-                    {businessUnits.map((u) => (
+                    {(divisionUnits.length ? divisionUnits : businessUnits).map((u) => (
                       <option key={u.id} value={String(u.id)}>{u.name}</option>
                     ))}
                   </select>
@@ -1095,7 +1243,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label style={{ fontSize: '12px', fontWeight: 600 }}>Salary Period / Title *</label>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><label style={{ fontSize: '12px', fontWeight: 600 }}>Salary Period / Title *</label><button type="button" onClick={() => setSalTitle('Dec 2026 Worker Salary Sheet')} style={{ fontSize: '10.5px', color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd', borderRadius: '4px', padding: '1px 6px', cursor: 'pointer', fontWeight: 600 }}>Use Example</button></div>
                   <input
                     type="text"
                     required
@@ -1530,7 +1678,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', fontWeight: 600 }}>Notes for Head Office (Bank / Cash Instruction)</label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><label style={{ fontSize: '12px', fontWeight: 600 }}>Notes for Head Office (Bank / Cash Instruction)</label><button type="button" onClick={() => setSalDetails('Transfer to worker bank accounts and send cash')} style={{ fontSize: '10.5px', color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd', borderRadius: '4px', padding: '1px 6px', cursor: 'pointer', fontWeight: 600 }}>Use Example</button></div>
                 <input
                   type="text"
                   value={salDetails}
@@ -1540,8 +1688,18 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                 />
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' }}>
                 <button type="button" onClick={() => setShowSalaryModal(false)} style={{ padding: '8px 14px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}>Cancel</button>
+                {!editingSalaryReqId && (
+                  <button
+                    type="button"
+                    onClick={() => void submitSalarySheet(true)}
+                    style={{ padding: '8px 15px', borderRadius: '6px', border: 'none', background: '#059669', color: '#fff', fontWeight: 700, cursor: 'pointer' }}
+                    title="Pay directly from your own Division Bank balance without sending notification to Head Office"
+                  >
+                    Pay Directly from Unit Bank
+                  </button>
+                )}
                 <button type="submit" style={{ padding: '8px 16px', borderRadius: '6px', border: 'none', background: '#4f46e5', color: '#fff', fontWeight: 700, cursor: 'pointer' }}>
                   <Send size={13} style={{ verticalAlign: 'middle', marginRight: '4px' }} /> {editingSalaryReqId ? 'Save Updated Salary Sheet' : 'Send Salary Sheet to HO'}
                 </button>
@@ -1578,30 +1736,42 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               {expCategory !== 'Petty Cash Credit Top-Up Request' && (
                 <div>
                   <label style={{ fontSize: '12px', fontWeight: 600 }}>Settlement Mode *</label>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginTop: '4px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px', marginTop: '4px' }}>
                     <button
                       type="button"
                       onClick={() => setExpMode('COUNTER_RECEIPT')}
                       style={{
-                        padding: '8px', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: 700,
+                        padding: '7px 6px', borderRadius: '6px', cursor: 'pointer', fontSize: '11.5px', fontWeight: 700,
                         border: expMode === 'COUNTER_RECEIPT' ? '2px solid #dc2626' : '1px solid #cbd5e1',
                         background: expMode === 'COUNTER_RECEIPT' ? '#fef2f2' : '#fff',
                         color: expMode === 'COUNTER_RECEIPT' ? '#b91c1c' : '#475569',
                       }}
                     >
-                      Settle from Unit Counter (-)
+                      Unit Cash Counter (-)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExpMode('UNIT_BANK_DIRECT' as any)}
+                      style={{
+                        padding: '7px 6px', borderRadius: '6px', cursor: 'pointer', fontSize: '11.5px', fontWeight: 700,
+                        border: (expMode as string) === 'UNIT_BANK_DIRECT' ? '2px solid #059669' : '1px solid #cbd5e1',
+                        background: (expMode as string) === 'UNIT_BANK_DIRECT' ? '#ecfdf5' : '#fff',
+                        color: (expMode as string) === 'UNIT_BANK_DIRECT' ? '#047857' : '#475569',
+                      }}
+                    >
+                      Unit Bank Direct
                     </button>
                     <button
                       type="button"
                       onClick={() => setExpMode('HO_REQUEST')}
                       style={{
-                        padding: '8px', borderRadius: '6px', cursor: 'pointer', fontSize: '12px', fontWeight: 700,
+                        padding: '7px 6px', borderRadius: '6px', cursor: 'pointer', fontSize: '11.5px', fontWeight: 700,
                         border: expMode === 'HO_REQUEST' ? '2px solid #4f46e5' : '1px solid #cbd5e1',
                         background: expMode === 'HO_REQUEST' ? '#eef2ff' : '#fff',
                         color: expMode === 'HO_REQUEST' ? '#3730a3' : '#475569',
                       }}
                     >
-                      Request Fund from HO
+                      Request from HO
                     </button>
                   </div>
                 </div>
@@ -1632,7 +1802,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                 <div>
                   <label style={{ fontSize: '12px', fontWeight: 600 }}>Division / Unit *</label>
                   <select value={expUnitId} onChange={(e) => setExpUnitId(e.target.value)} disabled={!isHOorAll} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}>
-                    {businessUnits.map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
+                    {(divisionUnits.length ? divisionUnits : businessUnits).map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
                   </select>
                 </div>
                 <div>
@@ -1662,14 +1832,14 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', fontWeight: 600 }}>Remarks / Bill Ref</label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><label style={{ fontSize: '12px', fontWeight: 600 }}>Remarks / Bill Ref</label><button type="button" onClick={() => setExpNotes('Advance for medical / Loom maintenance')} style={{ fontSize: '10.5px', color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd', borderRadius: '4px', padding: '1px 6px', cursor: 'pointer', fontWeight: 600 }}>Use Example</button></div>
                 <input type="text" value={expNotes} onChange={(e) => setExpNotes(e.target.value)} placeholder="e.g. Advance for medical / Loom maintenance" style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }} />
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '6px' }}>
                 <button type="button" onClick={() => setShowExpenseModal(false)} style={{ padding: '8px 14px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}>Cancel</button>
                 <button type="submit" style={{ padding: '8px 16px', borderRadius: '6px', border: 'none', background: '#dc2626', color: '#fff', fontWeight: 700, cursor: 'pointer' }}>
-                  {expMode === 'COUNTER_RECEIPT' && expCategory !== 'Petty Cash Credit Top-Up Request' ? 'Settle & Record (-)' : 'Send Request to HO'}
+                  {expMode === 'COUNTER_RECEIPT' && expCategory !== 'Petty Cash Credit Top-Up Request' ? 'Settle & Record (-)' : (expMode as string) === 'UNIT_BANK_DIRECT' && expCategory !== 'Petty Cash Credit Top-Up Request' ? 'Pay Directly from Unit Bank' : 'Send Request to HO'}
                 </button>
               </div>
             </form>
@@ -1697,7 +1867,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                 <div>
                   <label style={{ fontSize: '12px', fontWeight: 600 }}>Division / Unit *</label>
                   <select value={cbUnitId} onChange={(e) => setCbUnitId(e.target.value)} disabled={!isHOorAll} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}>
-                    {businessUnits.map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
+                    {(divisionUnits.length ? divisionUnits : businessUnits).map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
                   </select>
                 </div>
               )}
@@ -1737,7 +1907,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '12px', fontWeight: 600 }}>Remarks / Cheque / Ref No.</label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><label style={{ fontSize: '12px', fontWeight: 600 }}>Remarks / Cheque / Ref No.</label><button type="button" onClick={() => setCbRemarks('Cash withdrawn for salary & worker advances')} style={{ fontSize: '10.5px', color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd', borderRadius: '4px', padding: '1px 6px', cursor: 'pointer', fontWeight: 600 }}>Use Example</button></div>
                 <input type="text" value={cbRemarks} onChange={(e) => setCbRemarks(e.target.value)} placeholder="e.g. Cash withdrawn for salary & worker advances" style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }} />
               </div>
 
@@ -1761,7 +1931,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               <div>
                 <label style={{ fontSize: '12px', fontWeight: 600 }}>Division / Unit *</label>
                 <select value={scrapUnitId} onChange={(e) => setScrapUnitId(e.target.value)} disabled={!isHOorAll} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}>
-                  {businessUnits.map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
+                  {(divisionUnits.length ? divisionUnits : businessUnits).map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
                 </select>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
@@ -1797,13 +1967,27 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
           <div style={{ background: '#fff', borderRadius: '10px', width: '780px', maxWidth: '96vw', padding: '18px', maxHeight: '92vh', overflowY: 'auto' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
               <strong>A4 Print Preview — {printHeaderTitle}</strong>
-              <div style={{ display: 'flex', gap: '6px' }}>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                <button type="button" onClick={() => setPrintLayout('SINGLE_ALL' as any)} style={{ padding: '5px 9px', borderRadius: '5px', border: '1px solid #cbd5e1', background: (printLayout as any) === 'SINGLE_ALL' ? '#0f172a' : '#fff', color: (printLayout as any) === 'SINGLE_ALL' ? '#fff' : '#0f172a', fontSize: '12.5px', fontWeight: 700, cursor: 'pointer' }}>Single (1x)</button>
                 <button type="button" onClick={() => setPrintLayout('THREE_PART_A4')} style={{ padding: '5px 9px', borderRadius: '5px', border: '1px solid #cbd5e1', background: printLayout === 'THREE_PART_A4' ? '#0f172a' : '#fff', color: printLayout === 'THREE_PART_A4' ? '#fff' : '#0f172a', fontSize: '12.5px', fontWeight: 700, cursor: 'pointer' }}>3-Part A4</button>
                 <button type="button" onClick={() => setPrintLayout('ORIG_DUP_HALF')} style={{ padding: '5px 9px', borderRadius: '5px', border: '1px solid #cbd5e1', background: printLayout === 'ORIG_DUP_HALF' ? '#0f172a' : '#fff', color: printLayout === 'ORIG_DUP_HALF' ? '#fff' : '#0f172a', fontSize: '12.5px', fontWeight: 700, cursor: 'pointer' }}>Orig + Dup</button>
                 <button type="button" onClick={() => {
-  const list = printLayout === "THREE_PART_A4" ? [printSlips[0], printSlips[0], printSlips[0]] : printLayout === "ORIG_DUP_HALF" ? [printSlips[0], printSlips[0]] : printSlips;
-  printSlipsA4ThreePerPage(list.map((sl: any, i: number) => ({
-    slipNumber: sl.voucher_no || String(i + 1),
+  const expanded = printSlips.flatMap((sl: any, i: number) =>
+    printLayout === 'THREE_PART_A4'
+      ? [
+          { ...sl, copyLabel: 'ORIGINAL' },
+          { ...sl, copyLabel: 'DUPLICATE' },
+          { ...sl, copyLabel: 'ACCOUNTS' },
+        ]
+      : printLayout === 'ORIG_DUP_HALF'
+      ? [
+          { ...sl, copyLabel: 'ORIGINAL' },
+          { ...sl, copyLabel: 'DUPLICATE' },
+        ]
+      : [{ ...sl, copyLabel: 'SLIP #' + (i + 1) }]
+  );
+  printSlipsA4ThreePerPage(expanded.map((sl: any, i: number) => ({
+    slipNumber: (sl.voucher_no || String(i + 1)) + (sl.copyLabel && sl.copyLabel.indexOf('SLIP') !== 0 ? ' (' + sl.copyLabel + ')' : ''),
     date: sl.posting_date || "",
     partyName: sl.party_or_bank || "",
     description: sl.title || "",
@@ -1818,7 +2002,20 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               </div>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              {(printLayout === "THREE_PART_A4" ? ["PART 1: ORIGINAL", "PART 2: DUPLICATE", "PART 3: ACCOUNTS"].map(t => ({ sl: printSlips[0], t })) : printLayout === "ORIG_DUP_HALF" ? ["COPY 1: ORIGINAL", "COPY 2: DUPLICATE"].map(t => ({ sl: printSlips[0], t })) : printSlips.map((sl: any, i: number) => ({ sl, t: "SLIP #" + (i + 1) }))).map(({ sl, t }, idx) => (
+              {printSlips.flatMap((sl: any, i: number) =>
+                printLayout === 'THREE_PART_A4'
+                  ? [
+                      { sl, t: 'SLIP #' + (i + 1) + ' • PART 1: ORIGINAL' },
+                      { sl, t: 'SLIP #' + (i + 1) + ' • PART 2: DUPLICATE' },
+                      { sl, t: 'SLIP #' + (i + 1) + ' • PART 3: ACCOUNTS' },
+                    ]
+                  : printLayout === 'ORIG_DUP_HALF'
+                  ? [
+                      { sl, t: 'SLIP #' + (i + 1) + ' • COPY 1: ORIGINAL' },
+                      { sl, t: 'SLIP #' + (i + 1) + ' • COPY 2: DUPLICATE' },
+                    ]
+                  : [{ sl, t: 'SLIP #' + (i + 1) + ' • ' + (sl.payout_mode || 'BANK') }]
+              ).map(({ sl, t }, idx) => (
   <div key={idx} style={{ border: "1.5px solid #0f172a", borderRadius: "6px", padding: "12px 15px", fontSize: "13px" }}>
     <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "1px solid #cbd5e1", paddingBottom: "4px", marginBottom: "6px" }}>
       <strong>{activeCompany?.name || "TallyBIZ ERP"} ({sl.unit_name || "Division"})</strong>

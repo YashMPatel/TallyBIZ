@@ -569,10 +569,12 @@ export const SellingTab: FC<SellingTabProps> = ({
           <div style={{ color: '#64748b', fontSize: '13px', fontWeight: '600' }}>Total Purchases</div>
           <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#dc2626', marginTop: '6px' }}>{symbol} {dashboardSummary.total_purchases.toFixed(2)}</div>
         </div>
-        <div style={{ background: '#fff', padding: '18px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
-          <div style={{ color: '#64748b', fontSize: '13px', fontWeight: '600' }}>Bank Balance</div>
-          <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#10b981', marginTop: '6px' }}>{symbol} {dashboardSummary.bank_balance.toFixed(2)}</div>
-        </div>
+        {!(dashboardSummary as any).hide_bank_balance && (
+          <div style={{ background: '#fff', padding: '18px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+            <div style={{ color: '#64748b', fontSize: '13px', fontWeight: '600' }}>Bank Balance</div>
+            <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#10b981', marginTop: '6px' }}>{symbol} {dashboardSummary.bank_balance.toFixed(2)}</div>
+          </div>
+        )}
       </div>
 
       {/* LIVE ORDERS & MANUFACTURING DATE-WISE DISPATCH TRACKER */}

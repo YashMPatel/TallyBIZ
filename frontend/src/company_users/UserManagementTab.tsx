@@ -31,17 +31,18 @@ interface PendingUser {
 
 const makeTempPassword = () => `TB@${Math.floor(1000 + Math.random() * 9000)}`;
 
-interface Company {
-  id: number;
-  name: string;
-}
-
 export const UserManagementTab: React.FC = () => {
   const [pendingUsers, setPendingUsers] = useState<PendingUser[]>([]);
-  const [companies, setCompanies] = useState<Company[]>([]);
+  const [crossGranted, setCrossGranted] = useState<any[]>([]);
+  const [crossEligible, setCrossEligible] = useState<any[]>([]);
+  const [selectedCrossProfileId, setSelectedCrossProfileId] = useState<string>('');
+  const [units, setUnits] = useState<Array<{ id: number; name: string; unit_type: string }>>([]);
+  const [selectedUnits, setSelectedUnits] = useState<Record<number, string>>({});
+  const [staffUnitId, setStaffUnitId] = useState<string>('');
+  const [limits, setLimits] = useState({ manager_limit: 25000, gm_limit: 100000, ceo_limit: 500000, ca_limit: 1000000 });
+  const [savingLimits, setSavingLimits] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selectedRoles, setSelectedRoles] = useState<Record<number, string>>({});
-  const [selectedCompanies, setSelectedCompanies] = useState<Record<number, number>>({});
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [customPermsMap, setCustomPermsMap] = useState<Record<number, { allowed: string[]; revoked: string[] }>>({});
   const [expandedUserId, setExpandedUserId] = useState<number | null>(null);
@@ -81,9 +82,12 @@ export const UserManagementTab: React.FC = () => {
 
   const isRoleDefault = (roleStr: string, mod: typeof ALL_MODULES[0]) => {
     const r = String(roleStr || '').trim().toUpperCase().replace(/\s+/g, '_');
-    if (r === 'ADMIN') return true;
-    if (r === 'MANAGER' || r.includes('HEADOFFICE') || r.includes('HEAD_OFFICE')) return mod.mgrDefault;
-    return mod.salesDefault;
+    if (r === 'ADMIN' || r === 'OWNER') return true;
+    if (r === 'CA' || r.includes('HEADOFFICE')) return mod.key !== 'users_management';
+    if (r === 'CEO' || r === 'GM' || r === 'MANAGER') return !['users_management', 'capital_loans'].includes(mod.key);
+    if (r === 'ACCOUNTS') return ['approvals', 'payments', 'bank_accounts', 'accounts', 'reports', 'gst', 'petty_cash', 'suppliers', 'customers'].includes(mod.key);
+    if (r === 'FACTORY') return ['production', 'stock', 'stock_ledger', 'petty_cash'].includes(mod.key);
+    return ['selling', 'buying', 'customers', 'suppliers', 'returns', 'stock', 'stock_ledger', 'petty_cash'].includes(mod.key);
   };
 
   const isModuleChecked = (u: PendingUser, m: typeof ALL_MODULES[0]) => {
@@ -130,13 +134,13 @@ export const UserManagementTab: React.FC = () => {
 
         // Pre-fill selection defaults
         const rMap: Record<number, string> = {};
-        const cMap: Record<number, number> = {};
-        list.forEach((u: PendingUser) => {
-          rMap[u.id] = u.role || 'Sales User';
-          if (u.company_id) cMap[u.id] = u.company_id;
+        const uMap: Record<number, string> = {};
+        list.forEach((u: any) => {
+          rMap[u.id] = u.role || 'SALES_PURCHASE';
+          uMap[u.id] = u.assigned_unit_id ? String(u.assigned_unit_id) : 'ALL';
         });
         setSelectedRoles(rMap);
-        setSelectedCompanies(cMap);
+        setSelectedUnits(uMap);
         const pMap: Record<number, { allowed: string[]; revoked: string[] }> = {};
         list.forEach((u: PendingUser) => {
           const raw = u.custom_permissions;
@@ -145,6 +149,13 @@ export const UserManagementTab: React.FC = () => {
           else pMap[u.id] = { allowed: [], revoked: [] };
         });
         setCustomPermsMap(pMap);
+      }
+      const ccRes = await fetch(`${API_BASE}/accounts/users/cross-company/?company_id=${activeComp}`, { headers: authHeaders() });
+      if (ccRes.ok) {
+        const ccData = await ccRes.json();
+        setCrossGranted(ccData.granted || []);
+        setCrossEligible(ccData.eligible || []);
+        setSelectedCrossProfileId((ccData.eligible || [])[0]?.profile_id ? String((ccData.eligible || [])[0].profile_id) : '');
       }
     } catch (err) {
       console.error('Failed to fetch pending users:', err);
@@ -155,13 +166,42 @@ export const UserManagementTab: React.FC = () => {
 
   const fetchCompanies = async () => {
     try {
-      const res = await fetch(`${API_BASE}/accounts/companies/`);
-      if (res.ok) {
-        const data = await res.json();
-        setCompanies(Array.isArray(data) ? data : (data.results || []));
+      const uRes = await fetch(`${API_BASE}/accounts/units/`, { headers: authHeaders() });
+      if (uRes.ok) {
+        const uData = await uRes.json();
+        setUnits(Array.isArray(uData) ? uData : []);
+      }
+      const lRes = await fetch(`${API_BASE}/accounts/approval-limits/`, { headers: authHeaders() });
+      if (lRes.ok) {
+        const lData = await lRes.json();
+        setLimits({
+          manager_limit: Number(lData.manager_limit ?? 25000),
+          gm_limit: Number(lData.gm_limit ?? 100000),
+          ceo_limit: Number(lData.ceo_limit ?? 500000),
+          ca_limit: Number(lData.ca_limit ?? 1000000),
+        });
       }
     } catch (err) {
-      console.error('Failed to fetch companies:', err);
+      console.error('Failed to fetch companies/limits:', err);
+    }
+  };
+
+  const handleSaveLimits = async () => {
+    setSavingLimits(true);
+    try {
+      const res = await fetch(`${API_BASE}/accounts/approval-limits/`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify(limits),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'Failed to save limits');
+      setSuccessMsg('Approval Limit Matrix saved! ₹0 levels will auto-forward upward.');
+      setTimeout(() => setSuccessMsg(null), 4000);
+    } catch (err: any) {
+      alert(err.message || 'Could not save limits');
+    } finally {
+      setSavingLimits(false);
     }
   };
 
@@ -175,7 +215,7 @@ export const UserManagementTab: React.FC = () => {
     if (!staffUsername.trim()) return alert('Fixed User ID is required.');
     setCreatingStaff(true);
     try {
-      const activeCompId = localStorage.getItem('active_company_id') || (companies[0] ? String(companies[0].id) : '');
+      const activeCompId = localStorage.getItem('active_company_id') || '';
       const parts = staffFullName.trim().split(/\s+/);
       const res = await fetch(`${API_BASE}/accounts/users/create-staff/`, {
         method: 'POST',
@@ -189,6 +229,7 @@ export const UserManagementTab: React.FC = () => {
           phone: staffPhone.trim(),
           email: staffEmail.trim(),
           role: staffRole,
+          assigned_unit_id: staffUnitId || null,
         }),
       });
       const d = await res.json();
@@ -240,15 +281,51 @@ export const UserManagementTab: React.FC = () => {
     }
   };
 
+  const handleGrantCrossAccess = async () => {
+    if (!selectedCrossProfileId) return;
+    const activeCompId = localStorage.getItem('active_company_id') || '';
+    const res = await fetch(`${API_BASE}/accounts/users/${selectedCrossProfileId}/`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ action: 'grant_company_access', company_id: activeCompId }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      setSuccessMsg(d.message || 'Cross-company access granted!');
+      setTimeout(() => setSuccessMsg(null), 4000);
+      fetchPendingUsers();
+    } else {
+      alert(d.error || 'Could not grant access');
+    }
+  };
+
+  const handleRevokeCrossAccess = async (profileId: number, username: string) => {
+    if (!window.confirm(`Remove this company's access from @${username}?`)) return;
+    const activeCompId = localStorage.getItem('active_company_id') || '';
+    const res = await fetch(`${API_BASE}/accounts/users/${profileId}/`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ action: 'revoke_company_access', company_id: activeCompId }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      setSuccessMsg(d.message || 'Access revoked.');
+      setTimeout(() => setSuccessMsg(null), 4000);
+      fetchPendingUsers();
+    } else {
+      alert(d.error || 'Could not revoke access');
+    }
+  };
+
   const handleApprove = async (user: PendingUser) => {
     const role = selectedRoles[user.id] || user.role || 'Sales User';
-    const company_id = selectedCompanies[user.id] || (companies[0] ? companies[0].id : null);
+    const company_id = Number(localStorage.getItem('active_company_id') || user.company_id || 0) || null;
 
     try {
       const res = await fetch(`${API_BASE}/accounts/users/${user.id}/approve/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role, company_id, custom_permissions: customPermsMap[user.id] || { allowed: [], revoked: [] }, action: 'approve' }),
+        body: JSON.stringify({ role, company_id, assigned_unit_id: selectedUnits[user.id] || 'ALL', custom_permissions: customPermsMap[user.id] || { allowed: [], revoked: [] }, action: 'approve' }),
       });
 
       if (res.ok) {
@@ -321,6 +398,54 @@ export const UserManagementTab: React.FC = () => {
         </button>
       </div>
 
+      {/* Owner Approval Limit Matrix (Auto-Forward Ladder) */}
+      <div style={{ backgroundColor: '#ffffff', border: '1px solid #fde68a', borderRadius: '10px', padding: '16px 20px', boxShadow: '0 1px 3px rgba(0,0,0,0.03)' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+          <div>
+            <div style={{ fontSize: '14px', fontWeight: 700, color: '#92400e' }}>
+              ⚖️ Approval Limit Matrix (Transaction Authority Ladder)
+            </div>
+            <div style={{ fontSize: '12px', color: '#78350f', marginTop: '2px' }}>
+              Set max ₹ approval per role. If set to <strong>₹0</strong>, requests automatically bypass that role and forward upward. Above CA limit goes strictly to Owner.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveLimits}
+            disabled={savingLimits}
+            style={{ padding: '7px 16px', borderRadius: '6px', border: 'none', backgroundColor: '#d97706', color: '#fff', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+          >
+            {savingLimits ? 'Saving...' : '💾 Save Approval Limits'}
+          </button>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px' }}>
+          <div style={{ background: '#fffbeb', padding: '10px 12px', borderRadius: '8px', border: '1px solid #fcd34d' }}>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#92400e', marginBottom: '4px' }}>1. Manager Max Limit (₹)</label>
+            <input type="number" min="0" step="1000" value={limits.manager_limit} onChange={(e) => setLimits({ ...limits, manager_limit: Number(e.target.value) })}
+              style={{ width: '100%', padding: '6px 8px', borderRadius: '5px', border: '1px solid #f59e0b', fontSize: '13px', fontWeight: 700, boxSizing: 'border-box' }} />
+          </div>
+          <div style={{ background: '#fffbeb', padding: '10px 12px', borderRadius: '8px', border: '1px solid #fcd34d' }}>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#92400e', marginBottom: '4px' }}>2. GM Max Limit (₹)</label>
+            <input type="number" min="0" step="5000" value={limits.gm_limit} onChange={(e) => setLimits({ ...limits, gm_limit: Number(e.target.value) })}
+              style={{ width: '100%', padding: '6px 8px', borderRadius: '5px', border: '1px solid #f59e0b', fontSize: '13px', fontWeight: 700, boxSizing: 'border-box' }} />
+          </div>
+          <div style={{ background: '#fffbeb', padding: '10px 12px', borderRadius: '8px', border: '1px solid #fcd34d' }}>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#92400e', marginBottom: '4px' }}>3. CEO Max Limit (₹)</label>
+            <input type="number" min="0" step="10000" value={limits.ceo_limit} onChange={(e) => setLimits({ ...limits, ceo_limit: Number(e.target.value) })}
+              style={{ width: '100%', padding: '6px 8px', borderRadius: '5px', border: '1px solid #f59e0b', fontSize: '13px', fontWeight: 700, boxSizing: 'border-box' }} />
+          </div>
+          <div style={{ background: '#fffbeb', padding: '10px 12px', borderRadius: '8px', border: '1px solid #fcd34d' }}>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#92400e', marginBottom: '4px' }}>4. CA Max Limit (₹5L–₹10L)</label>
+            <input type="number" min="0" step="25000" value={limits.ca_limit} onChange={(e) => setLimits({ ...limits, ca_limit: Number(e.target.value) })}
+              style={{ width: '100%', padding: '6px 8px', borderRadius: '5px', border: '1px solid #f59e0b', fontSize: '13px', fontWeight: 700, boxSizing: 'border-box' }} />
+          </div>
+          <div style={{ background: '#f0fdf4', padding: '10px 12px', borderRadius: '8px', border: '1px solid #86efac' }}>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#166534', marginBottom: '4px' }}>5. Owner / Admin</label>
+            <div style={{ padding: '6px 8px', fontSize: '13px', fontWeight: 800, color: '#15803d' }}>UNLIMITED (Final)</div>
+          </div>
+        </div>
+      </div>
+
       {/* Direct Sub-User Creation (Fixed ID + Temporary Password) */}
       <form onSubmit={handleCreateSubUser} style={{ backgroundColor: '#ffffff', border: '1px solid #bae6fd', borderRadius: '10px', padding: '16px 20px' }}>
         <div style={{ fontSize: '14px', fontWeight: 700, color: '#0f172a', marginBottom: '4px' }}>
@@ -354,11 +479,25 @@ export const UserManagementTab: React.FC = () => {
             <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#475569', marginBottom: '4px' }}>Role</label>
             <select value={staffRole} onChange={(e) => setStaffRole(e.target.value)}
               style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', background: '#fff' }}>
-              <option value="Sales User">Sales User</option>
-              <option value="Manager">Manager</option>
-              <option value="Staff">Staff</option>
-              <option value="Headoffice (CA)">Headoffice (CA)</option>
-              <option value="ADMIN">Admin</option>
+              <option value="SALES_PURCHASE">Sales &amp; Purchase Dept</option>
+              <option value="FACTORY">Factory / Production Unit</option>
+              <option value="ACCOUNTS">Accounts &amp; Treasury</option>
+              <option value="MANAGER">Manager</option>
+              <option value="GM">General Manager (GM)</option>
+              <option value="CEO">CEO</option>
+              <option value="CA">Chartered Accountant (CA)</option>
+              <option value="ADMIN">Owner / Admin (Co-Admin)</option>
+              <option value="ADMIN">Owner / Admin</option>
+            </select>
+          </div>
+          <div>
+            <label style={{ display: 'block', fontSize: '11px', fontWeight: 700, color: '#0369a1', marginBottom: '4px' }}>Division Lock</label>
+            <select value={staffUnitId} onChange={(e) => setStaffUnitId(e.target.value)}
+              style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', border: '1px solid #7dd3fc', fontSize: '12px', background: '#f0f9ff' }}>
+              <option value="">All Divisions (HO / Exec)</option>
+              {units.map((un) => (
+                <option key={un.id} value={un.id}>{un.name}</option>
+              ))}
             </select>
           </div>
           <div>
@@ -487,31 +626,13 @@ export const UserManagementTab: React.FC = () => {
                 </select>
               </div>
 
-              {/* Company Selection */}
               <div>
                 <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#64748b', marginBottom: '4px' }}>
-                  Company Access
+                  Company Lock
                 </label>
-                <select
-                  value={selectedCompanies[u.id] || u.company_id || (companies[0]?.id || '')}
-                  onChange={(e) => setSelectedCompanies({ ...selectedCompanies, [u.id]: parseInt(e.target.value, 10) })}
-                  style={{
-                    padding: '6px 12px',
-                    fontSize: '12px',
-                    borderRadius: '6px',
-                    border: '1px solid #cbd5e1',
-                    backgroundColor: '#ffffff',
-                    color: '#0f172a',
-                    fontWeight: 500,
-                    minWidth: '160px',
-                  }}
-                >
-                  {companies.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
+                <div style={{ padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#f8fafc', color: '#0f172a', fontWeight: 600 }}>
+                  {u.company_name && u.company_name !== 'Unassigned' ? u.company_name : (localStorage.getItem('active_company_name') || 'Active Company')}
+                </div>
               </div>
 
               {/* Action Buttons */}
@@ -554,6 +675,65 @@ export const UserManagementTab: React.FC = () => {
         </div>
         );
       })()}
+
+            {/* Cross-Company Access Visibility & Grant Panel (Owner / CA / CEO / GM only) */}
+      <div style={{ backgroundColor: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '14px 18px', marginBottom: '20px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '14px', fontWeight: 700, color: '#0f172a' }}>
+              Cross-Company Access (Owner / CA / CEO / GM)
+            </h3>
+            <p style={{ margin: '2px 0 0', fontSize: '11.5px', color: '#475569' }}>
+              Shows external Owners, CAs, CEOs, or GMs allowed to open this company from the Company Gateway using their single login. Operational staff stay strictly locked to one company.
+            </p>
+          </div>
+          {crossEligible.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <select
+                value={selectedCrossProfileId}
+                onChange={(e) => setSelectedCrossProfileId(e.target.value)}
+                style={{ padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #94a3b8', backgroundColor: '#fff', fontWeight: 600 }}
+              >
+                {crossEligible.map((el) => (
+                  <option key={el.profile_id} value={String(el.profile_id)}>
+                    @{el.username} — {el.role} ({el.home_company})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleGrantCrossAccess}
+                style={{ padding: '6px 12px', fontSize: '12px', fontWeight: 700, backgroundColor: '#0284c7', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer' }}
+              >
+                + Allow This Company
+              </button>
+            </div>
+          )}
+        </div>
+        {crossGranted.length === 0 ? (
+          <div style={{ fontSize: '12px', color: '#64748b', fontStyle: 'italic' }}>
+            No external CA, CEO, GM, or Admin has been granted cross-company access to this company yet.
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            {crossGranted.map((g) => (
+              <div key={g.user_id} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '5px 10px', backgroundColor: '#e0f2fe', border: '1px solid #7dd3fc', borderRadius: '999px', fontSize: '12px', color: '#0369a1', fontWeight: 600 }}>
+                <span>@{g.username} ({g.role}) • Home: {g.home_company}</span>
+                {!['ADMIN', 'OWNER', 'SUPERADMIN'].includes(String(g.role || '').trim().toUpperCase()) && (
+                <button
+                  type="button"
+                  onClick={() => handleRevokeCrossAccess(g.profile_id, g.username)}
+                  title="Revoke access to this company"
+                  style={{ border: 'none', background: '#bae6fd', color: '#0c4a6e', borderRadius: '50%', width: '18px', height: '18px', cursor: 'pointer', fontWeight: 800, lineHeight: 1 }}
+                >
+                  ×
+                </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Approved / Active Users List */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '8px' }}>
@@ -598,6 +778,31 @@ export const UserManagementTab: React.FC = () => {
               </div>
             </div>
 
+            {(() => {
+              const isFixedOwner = Boolean((u as any).is_superuser || (u as any).is_main_owner);
+              if (isFixedOwner) {
+                return (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <span style={{ padding: '6px 12px', fontSize: '12px', fontWeight: 700, color: '#166534', backgroundColor: '#dcfce7', border: '1px solid #86efac', borderRadius: '6px' }}>
+                      👑 Owner / Admin (Fixed)
+                    </span>
+                    <span style={{ padding: '6px 12px', fontSize: '12px', fontWeight: 600, color: '#0369a1', backgroundColor: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '6px' }}>
+                      All Divisions (Consolidated)
+                    </span>
+                    <span style={{ padding: '6px 12px', fontSize: '12px', fontWeight: 700, color: '#334155', backgroundColor: '#f1f5f9', border: '1px solid #cbd5e1', borderRadius: '6px' }}>
+                      🔒 Full Permissions ({ALL_MODULES.length}/{ALL_MODULES.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleResetPassword(u)}
+                      style={{ padding: '7px 10px', fontSize: '12px', fontWeight: 600, color: '#b45309', backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', cursor: 'pointer' }}
+                    >
+                      🔑 Reset Password
+                    </button>
+                  </div>
+                );
+              }
+              return (
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
               <div>
                 <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#64748b', marginBottom: '3px' }}>Role</label>
@@ -606,23 +811,34 @@ export const UserManagementTab: React.FC = () => {
                   onChange={(e) => setSelectedRoles({ ...selectedRoles, [u.id]: e.target.value })}
                   style={{ padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#fff' }}
                 >
-                  <option value="ADMIN">Admin</option>
-                  <option value="Headoffice (CA)">Headoffice (CA)</option>
-                  <option value="Manager">Manager</option>
-                  <option value="Sales User">Sales User</option>
-                  <option value="Staff">Staff</option>
+              <option value="SALES_PURCHASE">Sales &amp; Purchase Dept</option>
+              <option value="FACTORY">Factory / Production Unit</option>
+              <option value="ACCOUNTS">Accounts &amp; Treasury</option>
+              <option value="MANAGER">Manager</option>
+              <option value="GM">General Manager (GM)</option>
+              <option value="CEO">CEO</option>
+              <option value="CA">Chartered Accountant (CA)</option>
+              <option value="ADMIN">Owner / Admin (Co-Admin)</option>
                 </select>
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#64748b', marginBottom: '3px' }}>Company</label>
+                <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#64748b', marginBottom: '3px' }}>Company Lock</label>
+                <div style={{ padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#f8fafc', color: '#334155', fontWeight: 600 }}>
+                  {localStorage.getItem('active_company_name') || u.company_name || 'Active Company'}
+                </div>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#0369a1', marginBottom: '3px' }}>Division Lock</label>
                 <select
-                  value={selectedCompanies[u.id] || u.company_id || (companies[0]?.id || '')}
-                  onChange={(e) => setSelectedCompanies({ ...selectedCompanies, [u.id]: parseInt(e.target.value, 10) })}
-                  style={{ padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #cbd5e1', backgroundColor: '#fff', minWidth: '150px' }}
+                  value={selectedUnits[u.id] || 'ALL'}
+                  onChange={(e) => setSelectedUnits({ ...selectedUnits, [u.id]: e.target.value })}
+                  style={{ padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #7dd3fc', backgroundColor: '#f0f9ff', minWidth: '140px', fontWeight: 600 }}
                 >
-                  {companies.map((c) => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
+                  <option value="ALL">All Divisions (Consolidated)</option>
+                  {units.map((un) => (
+                    <option key={un.id} value={String(un.id)}>{un.name}</option>
                   ))}
                 </select>
               </div>
@@ -655,8 +871,7 @@ export const UserManagementTab: React.FC = () => {
                 try { caller = JSON.parse(localStorage.getItem('user') || '{}'); } catch {}
                 const cRole = String(caller?.role || '').trim().toUpperCase();
                 const isCallerSuper = Boolean(caller?.is_superuser || caller?.is_staff || cRole === 'ADMIN' || cRole === 'SUPERADMIN' || cRole === 'OWNER' || !cRole);
-                const tRole = String(u.role || '').trim().toUpperCase();
-                const isTargetSuper = Boolean((u as any).is_superuser || tRole === 'ADMIN' || tRole === 'SUPERADMIN' || String(caller?.username || '') === String(u.username || ''));
+                const isTargetSuper = Boolean((u as any).is_superuser || (u as any).is_main_owner || String(caller?.username || '') === String(u.username || ''));
                 if (!isCallerSuper || isTargetSuper) return null;
                 return (
                   <button
@@ -688,6 +903,8 @@ export const UserManagementTab: React.FC = () => {
                 );
               })()}
             </div>
+              );
+            })()}
           </div>
           {expandedUserId === u.id && (
             <div style={{ paddingTop: '10px', borderTop: '1px dashed #e2e8f0', display: 'flex', flexWrap: 'wrap', gap: '8px' }}>

@@ -23,6 +23,9 @@ import { PaymentReconciliationModal } from './components/PaymentReconciliationMo
 import type { Customer, Supplier, Item, GLEntryRow, SalesInvoice, PurchaseInvoice, PaymentEntry, StockLedgerRow, FinancialStatements, JournalEntryPayload } from './types/erp';
 import { X, RefreshCw, Bell, CheckCircle } from 'lucide-react';
 import { API_BASE, GST_SLABS, getErrorMessage, newLine, getNextItemCode } from './utils/erpHelpers';
+import { loadMasterCache, saveMasterCache } from './db/tallybizDb';
+import { enqueueOfflineVoucher, isNetworkFailure } from './db/offlineSyncEngine';
+import { OfflineSyncBanner } from './components/OfflineSyncBanner';
 import { fieldStyle, getSalesPaymentStatusMap, getPurchasePaymentStatusMap, type DashboardSummary, type LineForm } from './utils/erpHelpers';
 import ReturnsTab from './components/tabs/ReturnsTab';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -64,19 +67,27 @@ function MainERPApp() {
   const [liveNotifications, setLiveNotifications] = useState<any[]>([]);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
   const [notifBankId, setNotifBankId] = useState<string>('');
+  const [notifCustomAmounts, setNotifCustomAmounts] = useState<Record<number, string>>({});
 
 
   const fetchLiveNotifications = useCallback(async () => {
     if (!isAuthenticated || !activeCompany?.id) return;
     try {
-      const res = await fetch(`${API_BASE}/accounts/requests/?company_id=${activeCompany.id}`);
+      const tok = localStorage.getItem('access_token');
+      const rStr = String((user as any)?.role || '');
+      const hdrs: Record<string, string> = { ...(tok ? { Authorization: `Bearer ${tok}` } : {}), ...(rStr ? { 'X-User-Role': rStr } : {}) };
+      const res = await fetch(`${API_BASE}/accounts/requests/?company_id=${activeCompany.id}`, { headers: hdrs });
       if (res.ok) {
         const rows = await res.json();
-        const openOnly = (Array.isArray(rows) ? rows : []).filter((r: any) => r.status === 'OPEN');
+        const rUp = rStr.toUpperCase().replace(/\s+/g, '_');
+        const isAcc = rUp === 'ACCOUNTS';
+        const openOnly = (Array.isArray(rows) ? rows : []).filter((r: any) =>
+          isAcc ? r.status === 'APPROVED' : (r.status === 'OPEN' || r.status === 'APPROVED' || r.status === 'RECONFIRM_NEEDED')
+        );
         setLiveNotifications(openOnly);
       }
     } catch {}
-  }, [isAuthenticated, activeCompany?.id]);
+  }, [isAuthenticated, activeCompany?.id, user]);
 
   useEffect(() => {
     void fetchLiveNotifications();
@@ -171,14 +182,15 @@ function MainERPApp() {
         body: JSON.stringify({
           action: 'CLOSE',
           payment_mode: mode,
-          bank_account_id: mode === 'BANK' ? chosenBank : undefined,
+          bank_account_id: chosenBank || undefined,
+          transfer_amount: notifCustomAmounts[reqId] ? Number(notifCustomAmounts[reqId]) : undefined,
           resolved_by: user?.username || 'Head Office',
           resolution_note: mode === 'FUND_UNIT_BANK' ? '' : `Paid via ${mode === 'CASH' ? 'Cash' : 'Bank Transfer'} from Notification Bell`,
         }),
       });
       if (res.ok) {
         await fetchLiveNotifications();
-        void loadData(activeCompany.id);
+        setTimeout(() => { void loadData(activeCompany.id); }, 0);
       }
     } catch {}
   };
@@ -217,6 +229,11 @@ function MainERPApp() {
         );
         let savedUnitId = localStorage.getItem('active_unit_id') || 'all';
         const isOnlyAdmin = Boolean(uAny.is_superuser || uAny.is_staff || rUpper === 'ADMIN' || rUpper === 'SUPERADMIN');
+        if (isOnlyAdmin && !localStorage.getItem('active_unit_id')) {
+          savedUnitId = 'all';
+          localStorage.setItem('active_unit_id', 'all');
+          setActiveUnitId('all');
+        }
         const isHOSubUser = !isOnlyAdmin && isAdminOrHO;
         if (isHOSubUser && list.length > 0) {
           const hoUnit = list.find((u: any) => u.unit_type === 'HO') || list[0];
@@ -227,10 +244,14 @@ function MainERPApp() {
           }
         }
         if (!isAdminOrHO && list.length > 0) {
+          const forcedId = uAny.assigned_unit_id ? String(uAny.assigned_unit_id) : '';
           const wantType = (rUpper.includes('PRODUCTION') || rUpper.includes('FACTORY') || rUpper.includes('MFG'))
             ? 'MANUFACTURING'
             : 'TRADING';
-          const matchedUnit = list.find((u: any) => u.unit_type === wantType) || list.find((u: any) => u.unit_type !== 'HO') || list[0];
+          const matchedUnit = (forcedId && list.find((u: any) => String(u.id) === forcedId))
+            || list.find((u: any) => u.unit_type === wantType)
+            || list.find((u: any) => u.unit_type !== 'HO')
+            || list[0];
           if (matchedUnit && String(matchedUnit.id) !== String(savedUnitId)) {
             savedUnitId = String(matchedUnit.id);
             localStorage.setItem('active_unit_id', savedUnitId);
@@ -601,8 +622,35 @@ function MainERPApp() {
     const seq = ++requestSeq.current;
     setLoading(true);
     setLoadError(null);
+    const compId = targetCompId || activeCompany?.id || localStorage.getItem('active_company_id') || '';
+    const numericCompId = Number(compId) || 0;
+    let hasLocalCache = false;
+    let cachedSyncTime = '';
+
+    if (numericCompId) {
+      const cached = await loadMasterCache(numericCompId);
+      if (cached && seq === requestSeq.current) {
+        hasLocalCache = true;
+        if (cached.lastSyncedAt) {
+          cachedSyncTime = new Date(cached.lastSyncedAt).toLocaleString();
+        }
+        if (cached.customers) setCustomers([...cached.customers].sort((a: any, b: any) => (b.id || 0) - (a.id || 0)));
+        if (cached.suppliers) setSuppliers([...cached.suppliers].sort((a: any, b: any) => (b.id || 0) - (a.id || 0)));
+        if (cached.items) setItems([...cached.items].sort((a: any, b: any) => (b.id || 0) - (a.id || 0)));
+        if (cached.salesInvoices) setInvoices([...cached.salesInvoices].sort((a: any, b: any) => (b.id || 0) - (a.id || 0)));
+        if (cached.purchaseInvoices) setPurchases([...cached.purchaseInvoices].sort((a: any, b: any) => (b.id || 0) - (a.id || 0)));
+        if (cached.payments) setPayments([...cached.payments].sort((a: any, b: any) => (b.id || 0) - (a.id || 0)));
+        if (cached.glEntries) setGlEntries([...cached.glEntries].sort((a: any, b: any) => (b.id || 0) - (a.id || 0)));
+        if (cached.stockLedger) setStockLedger([...cached.stockLedger].sort((a: any, b: any) => (b.id || 0) - (a.id || 0)));
+        if (cached.finance) setFinance(cached.finance);
+        if (cached.gstData) setGstData(cached.gstData);
+        if (cached.dashboardSummary) setDashboardSummary(cached.dashboardSummary);
+        if (cached.partyOutstanding) setPartyOutstanding(cached.partyOutstanding);
+        setLoading(false);
+      }
+    }
+
     try {
-      const compId = targetCompId || activeCompany?.id || localStorage.getItem('active_company_id') || '';
       const compParam = compId ? `company_id=${compId}` : '';
 
       const glParams = new URLSearchParams();
@@ -625,9 +673,9 @@ function MainERPApp() {
         fetch(`${API_BASE}/accounts/payments/?${compParam}`),
         fetch(`${API_BASE}/accounts/general-ledger/?${glParams.toString()}`),
         fetch(`${API_BASE}/stock/stock-ledger/?${stockParams.toString()}`),
-        fetch(`${API_BASE}/accounts/financial-statements/?${compParam}`),
+        fetch(`${API_BASE}/accounts/financial-statements/?${compParam}`, { headers: { ...(localStorage.getItem('access_token') ? { Authorization: `Bearer ${localStorage.getItem('access_token')}` } : {}), 'X-User-Role': String((user as any)?.role || '') } }),
         fetch(`${API_BASE}/accounts/gst-returns/?${compParam}`),
-        fetch(`${API_BASE}/accounts/dashboard-summary/?${compParam}`),
+        fetch(`${API_BASE}/accounts/dashboard-summary/?${compParam}`, { headers: { ...(localStorage.getItem('access_token') ? { Authorization: `Bearer ${localStorage.getItem('access_token')}` } : {}), 'X-User-Role': String((user as any)?.role || '') } }),
         fetch(`${API_BASE}/accounts/party-outstanding/?${compParam}`)
       ]);
 
@@ -668,11 +716,38 @@ function MainERPApp() {
       if (dash) setDashboardSummary(dash);
       if (party) setPartyOutstanding(party);
 
-      if (failed.length > 0) setLoadError(`Could not load: ${failed.join(', ')}.`);
+      if (numericCompId) {
+        void saveMasterCache(numericCompId, {
+          customers: cust,
+          suppliers: supp,
+          items: itemList,
+          salesInvoices: inv,
+          purchaseInvoices: pur,
+          payments: pay,
+          glEntries: gl,
+          stockLedger: stock,
+          finance: fin,
+          gstData: gst,
+          dashboardSummary: dash,
+          partyOutstanding: party,
+        });
+      }
+
+      if (failed.length > 0) {
+        setLoadError(
+          hasLocalCache
+            ? `Offline/Partial sync — showing cached data${cachedSyncTime ? ` (Last synced: ${cachedSyncTime})` : ''}.`
+            : `Could not load: ${failed.join(', ')}.`
+        );
+      }
     } catch (err) {
       if (seq !== requestSeq.current) return;
       console.error("API error:", err);
-      setLoadError('Could not reach the server.');
+      if (hasLocalCache) {
+        setLoadError(`Offline Mode — Showing cached data${cachedSyncTime ? ` (Last synced: ${cachedSyncTime})` : ''}.`);
+      } else {
+        setLoadError('Could not reach the server.');
+      }
     } finally {
       if (seq === requestSeq.current) setLoading(false);
     }
@@ -971,13 +1046,13 @@ function MainERPApp() {
       items: lineItems
     };
 
-    try {
-      const unitParam = activeUnitId && activeUnitId !== 'all' ? `?unit_id=${activeUnitId}` : '';
-      const url = editingId 
-        ? `${API_BASE}/selling/invoices/${editingId}/${unitParam}` 
-        : `${API_BASE}/selling/invoices/${unitParam}`;
-      const method = editingId ? 'PUT' : 'POST';
+    const unitParam = activeUnitId && activeUnitId !== 'all' ? `?unit_id=${activeUnitId}` : '';
+    const url = editingId
+      ? `${API_BASE}/selling/invoices/${editingId}/${unitParam}`
+      : `${API_BASE}/selling/invoices/${unitParam}`;
+    const method = editingId ? 'PUT' : 'POST';
 
+    try {
       const res = await fetch(url, {
         method,
         headers: { 'Content-Type': 'application/json' },
@@ -993,6 +1068,31 @@ function MainERPApp() {
       setEditingId(null);
       void loadData();
     } catch (err: unknown) {
+      const compId = Number(activeCompany?.id || localStorage.getItem('active_company_id') || 0);
+      if (compId && isNetworkFailure(err)) {
+        const queued = await enqueueOfflineVoucher({
+          companyId: compId,
+          unitId: activeUnitId,
+          voucherType: 'SALES_INVOICE',
+          endpoint: url,
+          method,
+          payload,
+        });
+        setInvoices(prev => [
+          {
+            ...payload,
+            id: -Date.now(),
+            invoice_number: `${payload.invoice_number} (QUEUED)`,
+            status: 'Queued Offline',
+            amount: net,
+          } as any,
+          ...prev,
+        ]);
+        setShowInvoiceModal(false);
+        setEditingId(null);
+        alert(`Offline: Sales Invoice saved to sync queue (${queued.localRef}). It will auto-sync when internet returns.`);
+        return;
+      }
       alert(getErrorMessage(err));
     }
   };
@@ -1006,30 +1106,58 @@ function MainERPApp() {
     const lineItems = buildLines(purchaseForm.lines);
     const net = sumLines(purchaseForm.lines);
     const tax = (net * (parseFloat(purchaseForm.tax_rate) || 0)) / 100;
+    const url = editingId ? `${API_BASE}/buying/invoices/${editingId}/` : `${API_BASE}/buying/invoices/`;
+    const method = editingId ? 'PUT' : 'POST';
+    const purchasePayload = {
+      bill_number: purchaseForm.bill_number,
+      supplier: selSupp.id,
+      supplier_name: selSupp.supplier_name,
+      company: activeCompany?.id || localStorage.getItem('active_company_id'),
+      posting_date: purchaseForm.posting_date,
+      due_date: purchaseForm.due_date,
+      net_total: net.toFixed(2),
+      tax_amount: tax.toFixed(2),
+      grand_total: (net + tax).toFixed(2),
+      status: purchaseForm.status,
+      items: lineItems
+    };
     try {
-      const url = editingId ? `${API_BASE}/buying/invoices/${editingId}/` : `${API_BASE}/buying/invoices/`;
-      const method = editingId ? 'PUT' : 'POST';
       const res = await fetch(url, {
         method, headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          bill_number: purchaseForm.bill_number, 
-          supplier: selSupp.id, 
-          supplier_name: selSupp.supplier_name,
-          company: activeCompany?.id || localStorage.getItem('active_company_id'),
-          posting_date: purchaseForm.posting_date, 
-          due_date: purchaseForm.due_date,
-          net_total: net.toFixed(2), 
-          tax_amount: tax.toFixed(2), 
-          grand_total: (net + tax).toFixed(2),
-          status: purchaseForm.status, 
-          items: lineItems
-        })
+        body: JSON.stringify(purchasePayload)
       });
       if (!res.ok) throw new Error('Failed to save purchase bill');
       setShowPurchaseModal(false);
       setEditingId(null);
       void loadData();
-    } catch (err: unknown) { alert(getErrorMessage(err)); }
+    } catch (err: unknown) {
+      const compId = Number(activeCompany?.id || localStorage.getItem('active_company_id') || 0);
+      if (compId && isNetworkFailure(err)) {
+        const queued = await enqueueOfflineVoucher({
+          companyId: compId,
+          unitId: activeUnitId,
+          voucherType: 'PURCHASE_INVOICE',
+          endpoint: url,
+          method,
+          payload: purchasePayload,
+        });
+        setPurchases(prev => [
+          {
+            ...purchasePayload,
+            id: -Date.now(),
+            bill_number: `${purchasePayload.bill_number} (QUEUED)`,
+            status: 'Queued Offline',
+            amount: net,
+          } as any,
+          ...prev,
+        ]);
+        setShowPurchaseModal(false);
+        setEditingId(null);
+        alert(`Offline: Purchase Bill saved to sync queue (${queued.localRef}). It will auto-sync when internet returns.`);
+        return;
+      }
+      alert(getErrorMessage(err));
+    }
   };
 
   const handleSavePayment = async (e: FormEvent<HTMLFormElement>) => {
@@ -1037,24 +1165,50 @@ function MainERPApp() {
     const amount = parseFloat(paymentForm.paid_amount);
     if (!paymentForm.party_name || !amount || amount <= 0) { alert('Enter valid party and amount'); return; }
     const partyType = paymentForm.payment_type === 'Receive' ? 'Customer' : 'Supplier';
+    const url = editingId ? `${API_BASE}/accounts/payments/${editingId}/` : `${API_BASE}/accounts/payments/`;
+    const method = editingId ? 'PUT' : 'POST';
+    const paymentPayload = {
+      ...paymentForm,
+      company: activeCompany?.id || localStorage.getItem('active_company_id'),
+      party_type: partyType,
+      paid_amount: amount.toFixed(2)
+    };
     try {
-      const url = editingId ? `${API_BASE}/accounts/payments/${editingId}/` : `${API_BASE}/accounts/payments/`;
-      const method = editingId ? 'PUT' : 'POST';
       const res = await fetch(url, {
-        method, 
+        method,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          ...paymentForm, 
-          company: activeCompany?.id || localStorage.getItem('active_company_id'),
-          party_type: partyType, 
-          paid_amount: amount.toFixed(2) 
-        })
+        body: JSON.stringify(paymentPayload)
       });
       if (!res.ok) throw new Error('Payment failed');
       setShowPaymentModal(false);
       setEditingId(null);
       void loadData();
-    } catch (err: unknown) { alert(getErrorMessage(err)); }
+    } catch (err: unknown) {
+      const compId = Number(activeCompany?.id || localStorage.getItem('active_company_id') || 0);
+      if (compId && isNetworkFailure(err)) {
+        const queued = await enqueueOfflineVoucher({
+          companyId: compId,
+          unitId: activeUnitId,
+          voucherType: 'PAYMENT',
+          endpoint: url,
+          method,
+          payload: paymentPayload,
+        });
+        setPayments(prev => [
+          {
+            ...paymentPayload,
+            id: -Date.now(),
+            voucher_no: `${paymentPayload.voucher_no} (QUEUED)`,
+          } as any,
+          ...prev,
+        ]);
+        setShowPaymentModal(false);
+        setEditingId(null);
+        alert(`Offline: Payment Entry saved to sync queue (${queued.localRef}). It will auto-sync when internet returns.`);
+        return;
+      }
+      alert(getErrorMessage(err));
+    }
   };
 
   const allPartyNames = Array.from(new Set([
@@ -1273,7 +1427,7 @@ function MainERPApp() {
             )}
 
             {activeCompany && isAdminOrHO && (
-              <div style={{ position: 'relative' }}>
+              <div style={{ position: 'relative', display: isAdminOrHO && (activeUnitId === 'all' || businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO') ? 'block' : 'none' }}>
                 <button
                   type="button"
                   onClick={() => {
@@ -1400,18 +1554,29 @@ function MainERPApp() {
                                 )}
                                 {canPayHere && (
                                   <>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', width: '100%', marginBottom: '4px' }}>
+                                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#334155' }}>Transfer ₹:</span>
+                                      <input
+                                        type="number"
+                                        step="0.01"
+                                        value={notifCustomAmounts[n.id] ?? String(n.amount || '')}
+                                        onChange={(e) => setNotifCustomAmounts((prev) => ({ ...prev, [n.id]: e.target.value }))}
+                                        style={{ width: '110px', padding: '3px 6px', borderRadius: '4px', border: '1px solid #94a3b8', fontSize: '11.5px', fontWeight: 700 }}
+                                        title="Edit transfer amount (send extra buffer funds if needed)"
+                                      />
+                                    </div>
                                     <button
                                       type="button"
                                       onClick={() => void handleQuickNotifPay(n.id, 'FUND_UNIT_BANK')}
                                       title="Transfer funds from HO Bank to this Division's allocated Bank Account"
-                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#4f46e5', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 9px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
                                     >
-                                      Fund Unit Bank
+                                      Transfer to Unit Bank
                                     </button>
                                     <button
                                       type="button"
+                                      style={{ display: 'none' }}
                                       onClick={() => void handleQuickNotifPay(n.id, 'BANK')}
-                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
                                     >
                                       <CheckCircle size={12} /> Pay Bank
                                     </button>
@@ -1698,6 +1863,11 @@ function MainERPApp() {
         </header>
 
         <div key={`${activeCompany?.id}-${activeUnitId}`} style={{ padding: '28px 36px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <OfflineSyncBanner
+            companyId={Number(activeCompany?.id) || undefined}
+            userRole={String((user as any)?.role || '')}
+            onSyncComplete={() => void loadData()}
+          />
           {loadError && (
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 16px', borderRadius: '8px', background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', fontSize: '13px' }}>
               <X size={16} />

@@ -313,17 +313,33 @@ Existing data in "${selComp.name}" will be replaced. Other companies will NOT be
                 <span style={{ fontSize: '12px', fontWeight: 600, color: '#475569' }}>
                   Select Company (Press <strong>Enter</strong> to open default):
                 </span>
-                <button
-                  type="button"
-                  onClick={() => { setShowCreateForm(true); setStatusMsg(null); }}
-                  style={{
-                    display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px',
-                    fontWeight: 600, color: '#0369a1', backgroundColor: '#e0f2fe',
-                    border: '1px solid #bae6fd', borderRadius: '6px', padding: '5px 10px', cursor: 'pointer'
-                  }}
-                >
-                  <PlusCircle size={14} /> Create Company (Admin)
-                </button>
+                {(() => {
+                  let user: any = {};
+                  try { user = JSON.parse(localStorage.getItem('user_data') || localStorage.getItem('rbac_user') || localStorage.getItem('user') || '{}'); } catch {}
+                  const rUp = String(user?.role || '').trim().toUpperCase();
+                  const canCreateComp = Boolean(
+                    user?.is_superuser ||
+                    user?.is_main_owner ||
+                    companies.length === 0 ||
+                    rUp === 'ADMIN' ||
+                    rUp === 'OWNER' ||
+                    rUp === 'SUPERADMIN'
+                  );
+                  if (!canCreateComp) return null;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => { setShowCreateForm(true); setStatusMsg(null); }}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px',
+                        fontWeight: 600, color: '#0369a1', backgroundColor: '#e0f2fe',
+                        border: '1px solid #bae6fd', borderRadius: '6px', padding: '5px 10px', cursor: 'pointer'
+                      }}
+                    >
+                      <PlusCircle size={14} /> Create Company (Admin)
+                    </button>
+                  );
+                })()}
               </div>
 
               {companies.length > 0 ? (

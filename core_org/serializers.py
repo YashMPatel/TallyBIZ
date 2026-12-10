@@ -132,6 +132,7 @@ class UserSignupSerializer(serializers.ModelSerializer):
                     address=address,
                     email=validated_data.get('email', ''),
                     phone=phone,
+                    owner_group=user,
                 )
                 acc_prof.company = new_acc_comp
                 acc_prof.role = 'ADMIN'

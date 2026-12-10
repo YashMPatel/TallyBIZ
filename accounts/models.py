@@ -2,8 +2,28 @@ from django.db import models
 from django.contrib.auth.models import User
 
 
+import re as _re
+
+def generate_company_schema_slug(name: str, existing_slugs=None) -> str:
+    existing = set(existing_slugs or [])
+    words = _re.findall(r'[A-Za-z0-9]+', str(name or '').strip())
+    if len(words) >= 2:
+        initials = ''.join(w[0].lower() for w in words[:4])
+    else:
+        initials = (words[0][:3].lower() if words else 'comp')
+    base = f"tallybiz_{initials}"
+    slug = base
+    idx = 2
+    while slug in existing:
+        slug = f"{base}{idx}"
+        idx += 1
+    return slug
+
+
 class Company(models.Model):
     name = models.CharField(max_length=255)
+    schema_name = models.CharField(max_length=64, unique=True, blank=True, null=True)
+    owner_group = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='owned_companies')
     tax_id = models.CharField(max_length=255, blank=True)
     address = models.TextField(blank=True)
 
@@ -35,8 +55,20 @@ class Company(models.Model):
     invoice_terms = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
 
+    @property
+    def display_code(self):
+        if self.schema_name and self.schema_name.startswith('tallybiz_'):
+            return 'TallyBIZ-' + self.schema_name.split('tallybiz_', 1)[1].upper()
+        return (self.schema_name or f'COMP-{self.id}').upper()
+
+    def save(self, *args, **kwargs):
+        if not self.schema_name:
+            qs = Company.objects.exclude(pk=self.pk).values_list('schema_name', flat=True)
+            self.schema_name = generate_company_schema_slug(self.name, qs)
+        super().save(*args, **kwargs)
+
     def __str__(self):
-        return self.name
+        return f"{self.name} ({self.display_code})" 
 
 
 
@@ -81,19 +113,38 @@ def ensure_default_units(company):
 
 class UserProfile(models.Model):
     ROLE_CHOICES = (
-        ('ADMIN', 'Admin'),
+        ('ADMIN', 'Owner / Admin'),
+        ('CA', 'Chartered Accountant (CA)'),
+        ('CEO', 'CEO'),
+        ('GM', 'General Manager (GM)'),
         ('MANAGER', 'Manager'),
+        ('ACCOUNTS', 'Accounts & Treasury'),
+        ('SALES_PURCHASE', 'Sales & Purchase Dept'),
+        ('FACTORY', 'Factory / Production Unit'),
         ('SALES_USER', 'Sales User'),
     )
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='profile')
-    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default='SALES_USER')
+    role = models.CharField(max_length=30, choices=ROLE_CHOICES, default='SALES_PURCHASE')
     company = models.ForeignKey(Company, on_delete=models.SET_NULL, null=True, blank=True, related_name='users')
     is_approved = models.BooleanField(default=False)
     assigned_unit = models.ForeignKey(BusinessUnit, on_delete=models.SET_NULL, null=True, blank=True, related_name='assigned_users')
+    max_approval_limit = models.DecimalField(max_digits=14, decimal_places=2, default=0.00)
     custom_permissions = models.JSONField(default=list, blank=True)
 
     def __str__(self):
         return f"{self.user.username} ({self.role})"
+
+
+class ApprovalLimitSetting(models.Model):
+    company = models.OneToOneField(Company, on_delete=models.CASCADE, related_name='approval_limits')
+    manager_limit = models.DecimalField(max_digits=14, decimal_places=2, default=25000.00)
+    gm_limit = models.DecimalField(max_digits=14, decimal_places=2, default=100000.00)
+    ceo_limit = models.DecimalField(max_digits=14, decimal_places=2, default=500000.00)
+    ca_limit = models.DecimalField(max_digits=14, decimal_places=2, default=1000000.00)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Approval Limits - {self.company.name}" 
 
 
 class PaymentEntry(models.Model):
@@ -227,11 +278,14 @@ class DepartmentRequest(models.Model):
         ('EXPENSE', 'Unit Expense / Maintenance Request'),
         ('PETTY_TOPUP', 'Petty Cash Credit Top-Up Request'),
         ('MATERIAL_PURCHASE', 'Raw Material / Outsource Purchase Request'),
+        ('PRODUCTION_ORDER', 'Sales to Factory Production Request'),
     )
     STATUS_CHOICES = (
-        ('OPEN', 'Open / Pending Approval'),
-        ('APPROVED', 'Approved / In Progress'),
-        ('CLOSED', 'Solved & Closed'),
+        ('OPEN', 'Pending Approval'),
+        ('RECONFIRM_NEEDED', 'Accounts Re-Confirm Query'),
+        ('APPROVED', 'Approved / Ready for Accounts'),
+        ('COMPLETED_PAID', 'Paid & GL Posted (Sent to Dept)'),
+        ('CLOSED', 'Accepted & Cleared by Dept'),
         ('REJECTED', 'Rejected'),
     )
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='dept_requests')
@@ -244,8 +298,15 @@ class DepartmentRequest(models.Model):
     details = models.TextField(blank=True, default='')
     line_items = models.JSONField(default=list, blank=True)
     amount = models.DecimalField(max_digits=12, decimal_places=2, default=0.00)
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='OPEN')
+    status = models.CharField(max_length=25, choices=STATUS_CHOICES, default='OPEN')
     requested_by = models.CharField(max_length=150, blank=True, default='')
+    current_approver_role = models.CharField(max_length=30, blank=True, default='MANAGER')
+    approved_by_name = models.CharField(max_length=150, blank=True, default='')
+    approved_by_role = models.CharField(max_length=50, blank=True, default='')
+    reconfirm_note = models.TextField(blank=True, default='')
+    payment_mode = models.CharField(max_length=50, blank=True, default='')
+    payment_ref_no = models.CharField(max_length=100, blank=True, default='')
+    gl_posted = models.BooleanField(default=False)
     resolved_by = models.CharField(max_length=150, blank=True, default='')
     resolution_note = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -256,6 +317,27 @@ class DepartmentRequest(models.Model):
 
     def __str__(self):
         return f"{self.request_no} - {self.title} ({self.status})"
+
+
+class DocumentQueryFlag(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='query_flags')
+    unit = models.ForeignKey(BusinessUnit, on_delete=models.SET_NULL, null=True, blank=True)
+    doc_type = models.CharField(max_length=50)
+    doc_ref = models.CharField(max_length=120)
+    entry_created_by = models.CharField(max_length=150, blank=True, default='')
+    flagged_by_name = models.CharField(max_length=150)
+    flagged_by_role = models.CharField(max_length=50)
+    query_message = models.TextField()
+    staff_reply = models.TextField(blank=True, default='')
+    is_resolved = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-id']
+
+    def __str__(self):
+        return f"{self.doc_type} {self.doc_ref} - Flagged by {self.flagged_by_role}" 
 
 
 class CompanyBankAccount(models.Model):
@@ -331,3 +413,16 @@ class CompanyLoan(models.Model):
 
     def __str__(self):
         return f"{self.loan_code} - {self.lender_name}"
+
+
+from django.db.models.signals import post_save
+from django.dispatch import receiver
+
+@receiver(post_save, sender=Company)
+def auto_provision_company_tenant(sender, instance, created, **kwargs):
+    if created and instance.schema_name:
+        try:
+            from backend.tenant_db import provision_tenant_tables
+            provision_tenant_tables(instance.schema_name)
+        except Exception as e:
+            print(f"[Tenant Auto-Provision Warning] {instance.schema_name}: {e}")

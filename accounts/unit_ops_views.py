@@ -9,10 +9,38 @@ from rest_framework import status
 from .models import (
     Company, BusinessUnit, ensure_default_units,
     GLEntry, PaymentEntry, UnitPettyCashTransaction, DepartmentRequest,
-    CompanyBankAccount
+    CompanyBankAccount, UserProfile, ApprovalLimitSetting, DocumentQueryFlag
 )
 from .views import get_active_company, resolve_active_unit
 
+
+
+def _resolve_required_approver(company, amount):
+    limits, _ = ApprovalLimitSetting.objects.get_or_create(company=company)
+    amt = Decimal(str(amount or 0))
+    ladder = [
+        ('MANAGER', Decimal(str(limits.manager_limit or 0))),
+        ('GM', Decimal(str(limits.gm_limit or 0))),
+        ('CEO', Decimal(str(limits.ceo_limit or 0))),
+        ('CA', Decimal(str(limits.ca_limit or 0))),
+    ]
+    for role_code, lim in ladder:
+        if lim > 0 and amt <= lim:
+            return role_code
+    return 'ADMIN'
+
+
+def _can_see_approver_identity(viewer_role, approver_role, is_originating_dept=False):
+    vr = str(viewer_role or '').strip().upper().replace(' ', '_')
+    ar = str(approver_role or '').strip().upper().replace(' ', '_')
+    if vr in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTS_&_TREASURY'):
+        return True
+    if is_originating_dept:
+        return True
+    hierarchy = {'MANAGER': 1, 'GM': 2, 'CEO': 3, 'CA': 4, 'ADMIN': 5, 'OWNER': 5}
+    v_lvl = hierarchy.get(vr, 0)
+    a_lvl = hierarchy.get(ar, 1)
+    return v_lvl >= a_lvl and v_lvl > 0
 
 class UnitPettyCashAPIView(APIView):
 
@@ -126,6 +154,34 @@ class UnitPettyCashAPIView(APIView):
                 or CompanyBankAccount.objects.filter(company=comp, is_active=True).first()
             )
         bank_ledger = bank_obj.ledger_name if bank_obj else 'Bank Account'
+        if txn_type == 'COUNTER_EXPENSE':
+            from django.db.models import Sum
+            u_txns = UnitPettyCashTransaction.objects.filter(company=comp, unit=unit_obj)
+            credits = (
+                (u_txns.filter(txn_type='BANK_WITHDRAWAL').aggregate(s=Sum('amount'))['s'] or Decimal('0.00'))
+                + (u_txns.filter(txn_type='HO_ALLOCATION').aggregate(s=Sum('amount'))['s'] or Decimal('0.00'))
+                + (u_txns.filter(txn_type='SCRAP_INCOME').aggregate(s=Sum('amount'))['s'] or Decimal('0.00'))
+            )
+            debits = (
+                (u_txns.filter(txn_type='COUNTER_EXPENSE').aggregate(s=Sum('amount'))['s'] or Decimal('0.00'))
+                + (u_txns.filter(txn_type='CASH_DEPOSIT').aggregate(s=Sum('amount'))['s'] or Decimal('0.00'))
+            )
+            cash_on_hand = (credits - debits).quantize(Decimal('0.01'))
+            if cash_on_hand < amt:
+                return Response(
+                    {'error': f"Insufficient Cash-on-Hand in {unit_obj.name} Counter (Available: ₹{cash_on_hand}, Required: ₹{amt}). First do 'Bank Cash Withdrawal (+)' from your Division Bank."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if txn_type == 'BANK_WITHDRAWAL' and bank_obj:
+            from django.db.models import Sum
+            agg = GLEntry.objects.filter(company=comp, account=bank_ledger).aggregate(dr=Sum('debit'), cr=Sum('credit'))
+            avail_bal = (agg['dr'] or Decimal('0.00')) - (agg['cr'] or Decimal('0.00'))
+            if avail_bal < amt:
+                return Response(
+                    {'error': f"Insufficient bank balance in {bank_obj.account_name}. Available: {avail_bal:.2f}, Requested: {amt:.2f}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         bank_label = bank_obj.account_name if bank_obj else 'Bank Account'
 
         p_date = data.get('posting_date') or timezone.now().date()
@@ -415,6 +471,7 @@ class UnitWorkerDirectoryAPIView(APIView):
 class DepartmentRequestListCreateAPIView(APIView):
 
     def get(self, request):
+        from backend.permissions import jwt_user
         comp = get_active_company(request)
         if not comp:
             return Response([])
@@ -423,8 +480,19 @@ class DepartmentRequestListCreateAPIView(APIView):
         if u and u.unit_type != 'HO':
             qs = qs.filter(Q(from_unit=u) | Q(to_unit=u))
 
-        rows = [
-            {
+        caller = jwt_user(request)
+        viewer_role = 'ADMIN'
+        if caller and not caller.is_superuser:
+            vp = UserProfile.objects.filter(user=caller).first()
+            viewer_role = (vp.role if vp else '') or (request.headers.get('X-User-Role') or 'SALES_PURCHASE')
+        elif request.headers.get('X-User-Role'):
+            viewer_role = request.headers.get('X-User-Role')
+
+        rows = []
+        for r in qs:
+            is_orig = bool(u and r.from_unit_id == u.id)
+            show_app = _can_see_approver_identity(viewer_role, r.approved_by_role, is_originating_dept=is_orig)
+            rows.append({
                 'id': r.id,
                 'request_no': r.request_no,
                 'posting_date': str(r.posting_date),
@@ -438,12 +506,17 @@ class DepartmentRequestListCreateAPIView(APIView):
                 'line_items': r.line_items or [],
                 'amount': float(r.amount),
                 'status': r.status,
+                'current_approver_role': r.current_approver_role,
+                'approved_by_name': r.approved_by_name if show_app else '',
+                'approved_by_role': r.approved_by_role if show_app else '',
+                'reconfirm_note': r.reconfirm_note,
+                'payment_mode': r.payment_mode,
+                'payment_ref_no': r.payment_ref_no,
+                'gl_posted': r.gl_posted,
                 'requested_by': r.requested_by,
                 'resolved_by': r.resolved_by,
                 'resolution_note': r.resolution_note,
-            }
-            for r in qs
-        ]
+            })
         return Response(rows)
 
     @transaction.atomic
@@ -462,6 +535,8 @@ class DepartmentRequestListCreateAPIView(APIView):
 
         if req_type == 'MATERIAL_PURCHASE':
             to_u = BusinessUnit.objects.filter(company=comp, unit_type='TRADING').first()
+        elif req_type == 'PRODUCTION_ORDER':
+            to_u = BusinessUnit.objects.filter(company=comp, unit_type='MANUFACTURING').first()
         else:
             to_u = BusinessUnit.objects.filter(company=comp, unit_type='HO').first()
 
@@ -473,89 +548,137 @@ class DepartmentRequestListCreateAPIView(APIView):
         if line_items and calc_amt <= 0:
             calc_amt = sum(Decimal(str(x.get('amount') or 0)) for x in line_items).quantize(Decimal('0.01'))
 
+        p_date = data.get('posting_date') or timezone.now().date()
+        req_user = (data.get('requested_by') or request.headers.get('X-Username') or 'Unit Staff').strip()
+        req_approver = _resolve_required_approver(comp, calc_amt)
+
         obj = DepartmentRequest.objects.create(
             company=comp,
             from_unit=from_u,
             to_unit=to_u,
             request_no=req_no,
-            posting_date=data.get('posting_date') or timezone.now().date(),
+            posting_date=p_date,
             request_type=req_type,
             title=(data.get('title') or f"{req_type} Request").strip(),
             details=(data.get('details') or '').strip(),
             line_items=line_items,
             amount=calc_amt,
             status='OPEN',
-            requested_by=(data.get('requested_by') or request.headers.get('X-Username') or 'Unit Staff').strip(),
+            current_approver_role=req_approver,
+            requested_by=req_user,
         )
-        return Response({'id': obj.id, 'request_no': obj.request_no, 'status': obj.status}, status=status.HTTP_201_CREATED)
+        return Response({
+            'id': obj.id,
+            'request_no': obj.request_no,
+            'status': obj.status,
+            'current_approver_role': obj.current_approver_role
+        }, status=status.HTTP_201_CREATED)
 
 
 class DepartmentRequestDetailAPIView(APIView):
 
-    @transaction.atomic
-    def put(self, request, pk):
+    def delete(self, request, pk):
         comp = get_active_company(request)
-        if not comp:
-            return Response({'error': 'Company not found'}, status=status.HTTP_404_NOT_FOUND)
         req_obj = DepartmentRequest.objects.filter(company=comp, id=pk).first()
         if not req_obj:
             return Response({'error': 'Request not found'}, status=status.HTTP_404_NOT_FOUND)
-        if req_obj.status != 'OPEN':
-            return Response({'error': 'Only OPEN requests can be edited'}, status=status.HTTP_400_BAD_REQUEST)
-
-        data = request.data
-        if 'title' in data and str(data.get('title') or '').strip():
-            req_obj.title = str(data['title']).strip()
-        if 'details' in data:
-            req_obj.details = str(data.get('details') or '').strip()
-        if 'from_unit_id' in data and data.get('from_unit_id'):
-            from_u = BusinessUnit.objects.filter(company=comp, id=data['from_unit_id']).first()
-            if from_u:
-                req_obj.from_unit = from_u
-        if 'line_items' in data and isinstance(data.get('line_items'), list):
-            req_obj.line_items = data['line_items']
-            calc_amt = sum(Decimal(str(x.get('amount') or 0)) for x in req_obj.line_items).quantize(Decimal('0.01'))
-            req_obj.amount = calc_amt
-        elif 'amount' in data:
-            req_obj.amount = Decimal(str(data.get('amount') or 0)).quantize(Decimal('0.01'))
-
-        req_obj.save()
-        return Response({
-            'id': req_obj.id,
-            'request_no': req_obj.request_no,
-            'status': req_obj.status,
-            'amount': float(req_obj.amount),
-        })
+        if req_obj.status not in ('OPEN', 'RECONFIRM_NEEDED', 'REJECTED'):
+            return Response({'error': 'Approved or paid requests cannot be deleted.'}, status=status.HTTP_400_BAD_REQUEST)
+        req_obj.delete()
+        return Response({'message': 'Deleted'}, status=status.HTTP_200_OK)
 
 
 class DepartmentRequestResolveAPIView(APIView):
 
     @transaction.atomic
     def post(self, request, pk):
+        from backend.permissions import jwt_user
         comp = get_active_company(request)
         req_obj = DepartmentRequest.objects.filter(company=comp, id=pk).first()
         if not req_obj:
             return Response({'error': 'Request not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        action = (request.data.get('action') or 'CLOSE').upper()
-        resolver = (request.data.get('resolved_by') or request.headers.get('X-Username') or 'Head Office').strip()
+        caller = jwt_user(request)
+        caller_prof = UserProfile.objects.filter(user=caller).first() if caller else None
+        caller_role = str((caller_prof.role if caller_prof else '') or request.headers.get('X-User-Role') or 'ADMIN').strip().upper().replace(' ', '_')
+        if caller and caller.is_superuser:
+            caller_role = 'ADMIN'
+        actor_name = (request.data.get('resolved_by') or (caller.get_full_name() or caller.username if caller else '') or request.headers.get('X-Username') or 'Authorized User').strip()
+
+        action = (request.data.get('action') or 'PAY_AND_POST').upper()
         note = (request.data.get('resolution_note') or '').strip()
-        payment_mode = (request.data.get('payment_mode') or 'BANK').upper()
-        bank_account_id = request.data.get('bank_account_id')
-        target_unit_bank_id = request.data.get('target_unit_bank_id')
+
+        # Step 2: Approval by Manager / GM / CEO / CA / Owner (Enforcing Limit Ladder)
+        if action == 'APPROVE':
+            limits, _ = ApprovalLimitSetting.objects.get_or_create(company=comp)
+            amt = Decimal(str(req_obj.amount or 0))
+            role_limits = {
+                'MANAGER': Decimal(str(limits.manager_limit or 0)),
+                'GM': Decimal(str(limits.gm_limit or 0)),
+                'CEO': Decimal(str(limits.ceo_limit or 0)),
+                'CA': Decimal(str(limits.ca_limit or 0)),
+                'HEADOFFICE_(CA)': Decimal(str(limits.ca_limit or 0)),
+                'HEADOFFICE_CA': Decimal(str(limits.ca_limit or 0)),
+            }
+            if caller_role not in ('ADMIN', 'OWNER'):
+                allowed_lim = role_limits.get(caller_role, Decimal('0'))
+                if allowed_lim <= 0 or amt > allowed_lim:
+                    return Response(
+                        {'error': f"Your approval limit is ₹{allowed_lim:,.2f}. Request amount ₹{amt:,.2f} exceeds your limit and must be approved by a higher authority."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+            req_obj.status = 'APPROVED'
+            req_obj.approved_by_name = actor_name
+            req_obj.approved_by_role = caller_role
+            req_obj.reconfirm_note = ''
+            if note:
+                req_obj.resolution_note = note
+            req_obj.save(update_fields=['status', 'approved_by_name', 'approved_by_role', 'reconfirm_note', 'resolution_note', 'updated_at'])
+            return Response({'id': req_obj.id, 'status': req_obj.status, 'approved_by_name': req_obj.approved_by_name, 'approved_by_role': req_obj.approved_by_role})
+
+        # Accounts asks for Re-confirmation if something is unclear
+        if action == 'RECONFIRM':
+            if not note:
+                return Response({'error': 'Please enter a re-confirmation note / question.'}, status=status.HTTP_400_BAD_REQUEST)
+            req_obj.status = 'RECONFIRM_NEEDED'
+            req_obj.reconfirm_note = note
+            req_obj.save(update_fields=['status', 'reconfirm_note', 'updated_at'])
+            return Response({'id': req_obj.id, 'status': req_obj.status, 'reconfirm_note': req_obj.reconfirm_note})
+
+        # Step 6: Department acknowledges & clears after receiving money/slip
+        if action == 'ACCEPT_CLEAR':
+            req_obj.status = 'CLOSED'
+            if note:
+                req_obj.resolution_note = f"{req_obj.resolution_note} | Dept Cleared: {note}".strip(' |')
+            req_obj.save(update_fields=['status', 'resolution_note', 'updated_at'])
+            return Response({'id': req_obj.id, 'status': 'CLOSED'})
 
         if action == 'REJECT':
             req_obj.status = 'REJECTED'
-            req_obj.resolved_by = resolver
+            req_obj.resolved_by = actor_name
             req_obj.resolution_note = note
             req_obj.save(update_fields=['status', 'resolved_by', 'resolution_note', 'updated_at'])
             return Response({'id': req_obj.id, 'status': req_obj.status})
 
-        if req_obj.status == 'CLOSED':
-            return Response({'id': req_obj.id, 'status': 'CLOSED'})
+        # Step 4 & 5: Accounts Department Executes Transaction & Auto-Posts GL Immediately
+        if caller_role not in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTS_&_TREASURY'):
+            return Response({'error': 'Only Accounts Department or Owner/CA can execute bank/cash payouts.'}, status=status.HTTP_403_FORBIDDEN)
+
+        if req_obj.status not in ('APPROVED', 'OPEN'):
+            if req_obj.status in ('COMPLETED_PAID', 'CLOSED'):
+                return Response({'id': req_obj.id, 'status': req_obj.status})
+            return Response({'error': 'Request must be Approved before Accounts can process payment.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        payment_mode = (request.data.get('payment_mode') or 'BANK').upper()
+        bank_account_id = request.data.get('bank_account_id')
+        target_unit_bank_id = request.data.get('target_unit_bank_id')
+        ref_no = (request.data.get('payment_ref_no') or req_obj.request_no).strip()
 
         p_date = timezone.now().date()
-        amt = Decimal(str(req_obj.amount or 0)).quantize(Decimal('0.01'))
+        override_amt = request.data.get('transfer_amount')
+        amt = Decimal(str(override_amt if override_amt not in (None, '') else (req_obj.amount or 0))).quantize(Decimal('0.01'))
+        if amt <= 0:
+            return Response({'error': 'Transfer amount must be greater than zero.'}, status=status.HTTP_400_BAD_REQUEST)
         ho_unit = BusinessUnit.objects.filter(company=comp, unit_type='HO').first() or req_obj.from_unit
 
         if payment_mode == 'CASH':
@@ -599,41 +722,32 @@ class DepartmentRequestResolveAPIView(APIView):
                 PaymentEntry.objects.create(
                     company=comp, unit=ho_unit, voucher_no=pvno, posting_date=p_date,
                     payment_type='Internal Transfer', party_type='Division Bank', party_name=f"{req_obj.from_unit.name} ({unit_bank_label})",
-                    mode_of_payment=f"HO Bank ({ho_bank_label}) -> Unit Bank ({unit_bank_label})", paid_amount=amt, reference_no=req_obj.request_no,
-                    remarks=f"Funded {unit_bank_label} for {req_obj.request_no} ({req_obj.title}) | Bank/UPI: {bank_part}, Cash Withdrawal: {cash_part}"
+                    mode_of_payment=f"HO Bank ({ho_bank_label}) -> Unit Bank ({unit_bank_label})", paid_amount=amt, reference_no=ref_no,
+                    remarks=f"Funded {unit_bank_label} for {req_obj.request_no} ({req_obj.title}) | Bank/UPI: {bank_part}, Cash: {cash_part}"
                 )
 
-                # 1. HO transfers funds from HO Bank -> Unit Allocated Bank
-                if ho_ledger != unit_ledger:
-                    GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account=unit_ledger, voucher_type='Unit Bank Funding', voucher_no=req_obj.request_no, against=ho_ledger, debit=amt, credit=Decimal('0.00'), remarks=f"HO Funded {unit_bank_label} for {req_obj.request_no}: {req_obj.title}")
-                    GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account=ho_ledger, voucher_type='Unit Bank Funding', voucher_no=req_obj.request_no, against=unit_ledger, debit=Decimal('0.00'), credit=amt, remarks=f"Transferred to {unit_bank_label} for {req_obj.request_no}")
+                GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account='Inter-Division Receivable', party_type='Division', party=req_obj.from_unit.name, voucher_type='Unit Bank Funding', voucher_no=req_obj.request_no, against=ho_ledger, debit=amt, credit=Decimal('0.00'), remarks=f"Accounts Funded {unit_bank_label} ({req_obj.from_unit.name}) for {req_obj.request_no}")
+                GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account=ho_ledger, voucher_type='Unit Bank Funding', voucher_no=req_obj.request_no, against=req_obj.from_unit.name, debit=Decimal('0.00'), credit=amt, remarks=f"Transferred to {unit_bank_label} for {req_obj.request_no}")
+                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account=unit_ledger, voucher_type='Unit Bank Funding', voucher_no=req_obj.request_no, against='Accounts Dept', debit=amt, credit=Decimal('0.00'), remarks=f"Funds received in {unit_bank_label} for {req_obj.request_no}")
+                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Inter-Division Payable', party_type='Division', party=ho_unit.name, voucher_type='Unit Bank Funding', voucher_no=req_obj.request_no, against=unit_ledger, debit=Decimal('0.00'), credit=amt, remarks=f"Payable to HO for {req_obj.request_no}")
 
-                # 2. Book Division Expense/Salary & Advance recovery against Unit Bank
-                exp_acc = 'Worker Wages & Salary' if req_obj.request_type == 'SALARY' else 'Unit Operating Expenses'
-                adv_recovered = sum(Decimal(str(x.get('advance_deduction') or 0)) for x in items).quantize(Decimal('0.01'))
-                gross_expense = (amt + adv_recovered).quantize(Decimal('0.01'))
-                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account=exp_acc, party_type='Department', party=req_obj.from_unit.name, voucher_type='Unit Payout', voucher_no=req_obj.request_no, against=unit_ledger, debit=gross_expense, credit=Decimal('0.00'), remarks=f"{req_obj.title} ({req_obj.request_no})")
-                if adv_recovered > 0:
-                    GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Worker Salary Advance', party_type='Department', party=req_obj.from_unit.name, voucher_type='Unit Payout', voucher_no=req_obj.request_no, against=exp_acc, debit=Decimal('0.00'), credit=adv_recovered, remarks=f"Advance Recovered in {req_obj.request_no}")
-                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account=unit_ledger, voucher_type='Unit Payout', voucher_no=req_obj.request_no, against=exp_acc, debit=Decimal('0.00'), credit=amt, remarks=f"Disburse from {unit_bank_label} (Bank/UPI: {bank_part}, Cash Withdraw: {cash_part})")
-
-                mode_label = f"Funded Unit Bank ({unit_bank_label}) from {ho_bank_label}"
+                mode_label = f"Funded Unit Bank ({unit_bank_label})"
                 if not note:
-                    note = f"HO transferred {amt} to {unit_bank_label}. Unit to withdraw {cash_part} cash & transfer {bank_part} via Bank/UPI."
+                    note = f"Completed & GL Posted: Transferred ₹{amt} to {unit_bank_label} (Bank/UPI: ₹{bank_part}, Cash: ₹{cash_part})."
             elif req_obj.request_type == 'PETTY_TOPUP':
                 cnt = UnitPettyCashTransaction.objects.filter(company=comp, voucher_no__startswith='PCA').count() + 1
                 vno = f"PCA-{cnt:04d}"
                 UnitPettyCashTransaction.objects.create(
                     company=comp, unit=req_obj.from_unit, voucher_no=vno, posting_date=p_date,
-                    txn_type='HO_ALLOCATION', party_or_payee=f"Head Office ({mode_label})",
+                    txn_type='HO_ALLOCATION', party_or_payee=f"Accounts Dept ({mode_label})",
                     expense_head='Petty Cash Top-Up', amount=amt,
-                    description=f"Approved Request {req_obj.request_no}: {req_obj.title}",
-                    created_by=resolver, sent_to_ho=True
+                    description=f"Completed Request {req_obj.request_no}: {req_obj.title}",
+                    created_by=actor_name, sent_to_ho=True
                 )
-                GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account='Inter-Division Receivable', party_type='Division', party=req_obj.from_unit.name, voucher_type='Petty Cash Allocation', voucher_no=vno, against=pay_ledger, debit=amt, credit=Decimal('0.00'), remarks=f"Approved {req_obj.request_no} ({mode_label})")
-                GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account=pay_ledger, voucher_type='Petty Cash Allocation', voucher_no=vno, against=req_obj.from_unit.name, debit=Decimal('0.00'), credit=amt, remarks=f"Approved {req_obj.request_no} ({mode_label})")
-                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Unit Petty Cash', voucher_type='Petty Cash Allocation', voucher_no=vno, against='Head Office', debit=amt, credit=Decimal('0.00'), remarks=f"Approved {req_obj.request_no}")
-                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Inter-Division Payable', party_type='Division', party=ho_unit.name, voucher_type='Petty Cash Allocation', voucher_no=vno, against='Unit Petty Cash', debit=Decimal('0.00'), credit=amt, remarks=f"Approved {req_obj.request_no}")
+                GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account='Inter-Division Receivable', party_type='Division', party=req_obj.from_unit.name, voucher_type='Petty Cash Allocation', voucher_no=vno, against=pay_ledger, debit=amt, credit=Decimal('0.00'), remarks=f"Paid {req_obj.request_no} ({mode_label})")
+                GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account=pay_ledger, voucher_type='Petty Cash Allocation', voucher_no=vno, against=req_obj.from_unit.name, debit=Decimal('0.00'), credit=amt, remarks=f"Paid {req_obj.request_no} ({mode_label})")
+                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Unit Petty Cash', voucher_type='Petty Cash Allocation', voucher_no=vno, against='Accounts Dept', debit=amt, credit=Decimal('0.00'), remarks=f"Cash Received for {req_obj.request_no}")
+                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Inter-Division Payable', party_type='Division', party=ho_unit.name, voucher_type='Petty Cash Allocation', voucher_no=vno, against='Unit Petty Cash', debit=Decimal('0.00'), credit=amt, remarks=f"Payable for {req_obj.request_no}")
             else:
                 exp_acc = 'Worker Wages & Salary' if req_obj.request_type == 'SALARY' else 'Unit Operating Expenses'
                 pay_cnt = PaymentEntry.objects.filter(company=comp).count() + 1
@@ -641,16 +755,138 @@ class DepartmentRequestResolveAPIView(APIView):
                 PaymentEntry.objects.create(
                     company=comp, unit=ho_unit, voucher_no=pvno, posting_date=p_date,
                     payment_type='Pay', party_type='Unit Expense', party_name=f"{req_obj.from_unit.name} ({exp_acc})",
-                    mode_of_payment=mode_label, paid_amount=amt, reference_no=req_obj.request_no,
+                    mode_of_payment=mode_label, paid_amount=amt, reference_no=ref_no,
                     remarks=f"{req_obj.title} ({mode_label}) — {note}"
                 )
                 GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account='Inter-Division Receivable', party_type='Division', party=req_obj.from_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=pay_ledger, debit=amt, credit=Decimal('0.00'), remarks=f"Paid via {mode_label} for {req_obj.from_unit.name}: {req_obj.title}")
                 GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account=pay_ledger, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=req_obj.from_unit.name, debit=Decimal('0.00'), credit=amt, remarks=f"Paid {req_obj.request_no} ({mode_label}): {req_obj.title}")
-                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account=exp_acc, party_type='Department', party=req_obj.from_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against='Head Office', debit=amt, credit=Decimal('0.00'), remarks=f"{req_obj.title} ({req_obj.request_no})")
-                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Inter-Division Payable', party_type='Division', party=ho_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=exp_acc, debit=Decimal('0.00'), credit=amt, remarks=f"Payable to Head Office for {req_obj.request_no}")
+                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account=exp_acc, party_type='Department', party=req_obj.from_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against='Accounts Dept', debit=amt, credit=Decimal('0.00'), remarks=f"{req_obj.title} ({req_obj.request_no})")
+                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Inter-Division Payable', party_type='Division', party=ho_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=exp_acc, debit=Decimal('0.00'), credit=amt, remarks=f"Payable to HO for {req_obj.request_no}")
 
-        req_obj.status = 'CLOSED'
-        req_obj.resolved_by = resolver
-        req_obj.resolution_note = note or f"Approved, paid via {mode_label} & closed."
-        req_obj.save(update_fields=['status', 'resolved_by', 'resolution_note', 'updated_at'])
-        return Response({'id': req_obj.id, 'request_no': req_obj.request_no, 'status': 'CLOSED'})
+        req_obj.status = 'COMPLETED_PAID'
+        req_obj.resolved_by = actor_name
+        req_obj.payment_mode = mode_label
+        req_obj.payment_ref_no = ref_no
+        req_obj.gl_posted = True
+        req_obj.resolution_note = note or f"Completed & GL Posted via {mode_label} (Ref: {ref_no}). Cash/Transfer sent to department."
+        req_obj.save(update_fields=['status', 'resolved_by', 'payment_mode', 'payment_ref_no', 'gl_posted', 'resolution_note', 'updated_at'])
+        return Response({
+            'id': req_obj.id,
+            'request_no': req_obj.request_no,
+            'status': 'COMPLETED_PAID',
+            'gl_posted': True,
+            'message': 'Completed, Cash/Transfer sent & GL posted automatically.'
+        })
+
+
+class ApprovalLimitSettingAPIView(APIView):
+
+    def get(self, request):
+        comp = get_active_company(request)
+        if not comp:
+            return Response({'manager_limit': 25000, 'gm_limit': 100000, 'ceo_limit': 500000, 'ca_limit': 1000000})
+        obj, _ = ApprovalLimitSetting.objects.get_or_create(company=comp)
+        return Response({
+            'company_id': comp.id,
+            'manager_limit': float(obj.manager_limit),
+            'gm_limit': float(obj.gm_limit),
+            'ceo_limit': float(obj.ceo_limit),
+            'ca_limit': float(obj.ca_limit),
+        })
+
+    def post(self, request):
+        from backend.permissions import jwt_user
+        caller = jwt_user(request)
+        if caller and not caller.is_superuser:
+            prof = UserProfile.objects.filter(user=caller).first()
+            r = str((prof.role if prof else '') or '').strip().upper()
+            if r not in ('ADMIN', 'OWNER'):
+                return Response({'error': 'Only Owner / Admin can modify approval limits.'}, status=status.HTTP_403_FORBIDDEN)
+        comp = get_active_company(request)
+        if not comp:
+            return Response({'error': 'Company not found'}, status=status.HTTP_404_NOT_FOUND)
+        obj, _ = ApprovalLimitSetting.objects.get_or_create(company=comp)
+        data = request.data or {}
+        if 'manager_limit' in data:
+            obj.manager_limit = Decimal(str(data['manager_limit'] or 0))
+        if 'gm_limit' in data:
+            obj.gm_limit = Decimal(str(data['gm_limit'] or 0))
+        if 'ceo_limit' in data:
+            obj.ceo_limit = Decimal(str(data['ceo_limit'] or 0))
+        if 'ca_limit' in data:
+            obj.ca_limit = Decimal(str(data['ca_limit'] or 0))
+        obj.save()
+        return Response({
+            'message': 'Approval matrix updated successfully!',
+            'manager_limit': float(obj.manager_limit),
+            'gm_limit': float(obj.gm_limit),
+            'ceo_limit': float(obj.ceo_limit),
+            'ca_limit': float(obj.ca_limit),
+        })
+
+
+class DocumentQueryFlagAPIView(APIView):
+
+    def get(self, request):
+        comp = get_active_company(request)
+        if not comp:
+            return Response([])
+        qs = DocumentQueryFlag.objects.filter(company=comp).select_related('unit')
+        doc_type = request.query_params.get('doc_type')
+        doc_ref = request.query_params.get('doc_ref')
+        if doc_type:
+            qs = qs.filter(doc_type__iexact=doc_type)
+        if doc_ref:
+            qs = qs.filter(doc_ref__iexact=doc_ref)
+        return Response([
+            {
+                'id': f.id,
+                'unit_name': f.unit.name if f.unit else 'All Divisions',
+                'doc_type': f.doc_type,
+                'doc_ref': f.doc_ref,
+                'entry_created_by': f.entry_created_by,
+                'flagged_by_name': f.flagged_by_name,
+                'flagged_by_role': f.flagged_by_role,
+                'query_message': f.query_message,
+                'staff_reply': f.staff_reply,
+                'is_resolved': f.is_resolved,
+                'created_at': f.created_at.strftime('%Y-%m-%d %H:%M'),
+            }
+            for f in qs
+        ])
+
+    def post(self, request):
+        from backend.permissions import jwt_user
+        comp = get_active_company(request)
+        if not comp:
+            return Response({'error': 'Company not found'}, status=status.HTTP_404_NOT_FOUND)
+        data = request.data or {}
+        action = (data.get('action') or 'CREATE').upper()
+
+        if action == 'REPLY':
+            flag_id = data.get('id')
+            f = DocumentQueryFlag.objects.filter(company=comp, id=flag_id).first()
+            if not f:
+                return Response({'error': 'Query flag not found'}, status=status.HTTP_404_NOT_FOUND)
+            f.staff_reply = (data.get('staff_reply') or '').strip()
+            f.is_resolved = bool(data.get('is_resolved', True))
+            f.save(update_fields=['staff_reply', 'is_resolved', 'updated_at'])
+            return Response({'id': f.id, 'is_resolved': f.is_resolved, 'staff_reply': f.staff_reply})
+
+        caller = jwt_user(request)
+        prof = UserProfile.objects.filter(user=caller).first() if caller else None
+        role_str = str((prof.role if prof else '') or request.headers.get('X-User-Role') or 'MANAGER').strip()
+        name_str = ((caller.get_full_name() or caller.username) if caller else '') or request.headers.get('X-Username') or 'Reviewer'
+        u = resolve_active_unit(request, comp)
+
+        f = DocumentQueryFlag.objects.create(
+            company=comp,
+            unit=u if (u and u.unit_type != 'HO') else None,
+            doc_type=(data.get('doc_type') or 'Voucher').strip(),
+            doc_ref=(data.get('doc_ref') or '').strip(),
+            entry_created_by=(data.get('entry_created_by') or '').strip(),
+            flagged_by_name=name_str,
+            flagged_by_role=role_str,
+            query_message=(data.get('query_message') or '').strip(),
+        )
+        return Response({'id': f.id, 'message': 'Query sent to entry creator!'}, status=status.HTTP_201_CREATED)

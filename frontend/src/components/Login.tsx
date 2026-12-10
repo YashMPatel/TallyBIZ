@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { InstallShareModal } from './InstallShareModal';
 import { useAuth } from '../context/AuthContext';
 import { API_BASE } from '../utils/erpHelpers';
 
@@ -290,6 +291,25 @@ export const Login: React.FC = () => {
   const [forgotLoading, setForgotLoading] = useState(false);
   const [forgotResult, setForgotResult] = useState<{ ok: boolean; text: string; preview?: string } | null>(null);
 
+  const [showInstallShare, setShowInstallShare] = useState(false);
+  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+
+  useEffect(() => {
+    const handler = (e: any) => {
+      e.preventDefault();
+      setDeferredPrompt(e);
+    };
+    window.addEventListener('beforeinstallprompt', handler);
+    return () => window.removeEventListener('beforeinstallprompt', handler);
+  }, []);
+
+  const handleTriggerInstall = async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    setDeferredPrompt(null);
+  };
+
   const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!forgotId.trim()) return;
@@ -523,7 +543,26 @@ export const Login: React.FC = () => {
           >
             Create Company / Sign Up
           </button>
-        </div>
+        
+          <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px solid #f1f5f9', textAlign: 'center' }}>
+            <button
+              type="button"
+              onClick={() => setShowInstallShare(true)}
+              style={{
+                background: '#f0f9ff',
+                border: '1px solid #bae6fd',
+                color: '#0369a1',
+                borderRadius: '8px',
+                padding: '7px 14px',
+                fontSize: '12px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              📲 Install App / Share Link (QR)
+            </button>
+          </div>
+</div>
       </div>
 
       {showForgot && (
@@ -572,6 +611,13 @@ export const Login: React.FC = () => {
           </div>
         </div>
       )}
+
+      <InstallShareModal
+        isOpen={showInstallShare}
+        onClose={() => setShowInstallShare(false)}
+        deferredPrompt={deferredPrompt}
+        onTriggerInstall={handleTriggerInstall}
+      />
 
       <SignupModal
         isOpen={showSignup}

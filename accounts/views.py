@@ -22,7 +22,26 @@ from buying.models import PurchaseInvoice, DebitNote
 from stock.models import Item, StockLedgerEntry
 
 
+def _user_can_access_company(user, comp):
+    if not comp:
+        return False
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    if user.is_superuser or getattr(comp, 'owner_group_id', None) == user.id:
+        return True
+    prof = getattr(user, 'profile', None)
+    if prof and prof.company_id == comp.id:
+        return True
+    try:
+        from core_org.models import UserCompanyAccess
+        return UserCompanyAccess.objects.filter(user=user, company__name__iexact=comp.name).exists()
+    except Exception:
+        return False
+
+
 def get_active_company(request):
+    from rest_framework.exceptions import PermissionDenied
+    req_user = _resolve_gateway_user(request)
     comp_id = (
         request.headers.get('X-Company-Id')
         or request.GET.get('company_id')
@@ -33,12 +52,14 @@ def get_active_company(request):
         try:
             comp = AccountsCompany.objects.filter(id=int(comp_id)).first()
             if comp:
+                if req_user and not _user_can_access_company(req_user, comp):
+                    raise PermissionDenied('Access denied: You are not authorized for this company.')
                 return comp
         except (ValueError, TypeError):
             pass
-    if hasattr(request.user, 'profile') and request.user.profile.company:
-        return request.user.profile.company
-    return AccountsCompany.objects.first()
+    if req_user and hasattr(req_user, 'profile') and req_user.profile.company:
+        return req_user.profile.company
+    return None
 
 
 
@@ -149,25 +170,30 @@ class AccountsCompanyListView(APIView):
 
     def get(self, request):
         req_user = _resolve_gateway_user(request)
+        MULTI_COMP_ROLES = {'ADMIN', 'OWNER', 'CA', 'CEO', 'GM', 'HEADOFFICE (CA)', 'HO'}
         if req_user:
             from django.db.models import Q
             prof = getattr(req_user, 'profile', None)
+            role_up = str((prof.role if prof else '') or '').strip().upper()
+            is_multi = bool(req_user.is_superuser or role_up in MULTI_COMP_ROLES)
+
             allowed_ids = set()
             allowed_names = set()
             if prof and prof.company_id:
                 allowed_ids.add(prof.company_id)
                 if getattr(prof.company, 'name', None):
                     allowed_names.add(prof.company.name.strip())
+
+            # Always include any company where user is granted cross-company access (Admin/CA/CEO/GM)
             try:
-                from core_org.models import UserCompanyAccess, OrgUserProfile
+                from core_org.models import UserCompanyAccess
                 for acc in UserCompanyAccess.objects.filter(user=req_user).select_related('company'):
-                    if acc.company and acc.company.name:
+                    acc_role = str(acc.role or '').strip().upper()
+                    if (is_multi or acc_role in MULTI_COMP_ROLES) and acc.company and acc.company.name:
                         allowed_names.add(acc.company.name.strip())
-                org_p = OrgUserProfile.objects.filter(user=req_user).select_related('active_company').first()
-                if org_p and org_p.active_company and org_p.active_company.name:
-                    allowed_names.add(org_p.active_company.name.strip())
             except Exception:
                 pass
+
             q_filter = Q()
             if allowed_ids:
                 q_filter |= Q(id__in=allowed_ids)
@@ -209,6 +235,12 @@ class AccountsCompanySwitchView(APIView):
         try:
             company = AccountsCompany.objects.get(id=company_id)
             req_user = _resolve_gateway_user(request)
+            if req_user and not req_user.is_superuser:
+                prof = UserProfile.objects.filter(user=req_user).first()
+                from core_org.models import UserCompanyAccess
+                has_uca = UserCompanyAccess.objects.filter(user=req_user, company__name__iexact=company.name).exists()
+                if not prof or (prof.company_id != company.id and not has_uca):
+                    return Response({'error': 'Access denied: You are not authorized for this company.'}, status=status.HTTP_403_FORBIDDEN)
             if req_user:
                 prof = UserProfile.objects.filter(user=req_user).first()
                 if prof:
@@ -240,6 +272,18 @@ class AccountsCompanySwitchView(APIView):
         except Exception:
             return Response({'error': 'Company not found'}, status=status.HTTP_404_NOT_FOUND)
 
+
+def _get_caller_role_upper(request):
+    from backend.permissions import jwt_user
+    u = jwt_user(request)
+    if not u:
+        hdr_role = (request.headers.get('X-User-Role') or '').strip().upper().replace(' ', '_')
+        return hdr_role or 'ADMIN'
+    if u.is_superuser:
+        return 'ADMIN'
+    prof = UserProfile.objects.filter(user=u).first()
+    r = str((prof.role if prof else '') or request.headers.get('X-User-Role') or '').strip().upper().replace(' ', '_')
+    return r or 'ADMIN'
 
 class FinancialStatementsAPIView(APIView):
     def get(self, request):
@@ -470,14 +514,15 @@ class FinancialStatementsAPIView(APIView):
                 "output_liability": float(output_gst),
                 "net_payable": float(net_gst),
             },
+            "hide_capital_assets": _get_caller_role_upper(request) not in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA'),
             "balance_sheet": {
                 "assets": {
                     "bank_cash": float(bank_balance),
-                    "fixed_assets": float(fixed_assets),
+                    "fixed_assets": 0.0 if _get_caller_role_upper(request) not in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA') else float(fixed_assets),
                     "debtors_receivable": float(debtors),
                     "gst_credit": float(gst_credit),
                     "closing_stock": float(closing_stock_val),
-                    "total_assets": float(total_assets),
+                    "total_assets": float(total_assets - fixed_assets) if _get_caller_role_upper(request) not in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA') else float(total_assets),
                 },
                 "liabilities": {
                     "creditors_payable": float(creditors),
@@ -639,10 +684,13 @@ class DashboardSummaryAPIView(APIView):
         currency = getattr(company, 'default_currency', 'CAD' if company and 'CAD' in company.name else 'INR') if company else 'INR'
         symbol = getattr(company, 'currency_symbol', '$' if company and ('CAD' in company.name or 'USD' in company.name) else '₹') if company else '₹'
 
+        caller_r = _get_caller_role_upper(request)
+        hide_bank = caller_r in ('SALES_USER', 'SALES_&_PURCHASE_DEPT', 'SALES_PURCHASE', 'FACTORY', 'FACTORY_/_PRODUCTION_UNIT', 'STAFF')
         return Response({
             "total_sales": float(total_sales),
             "total_purchases": float(total_purchases),
-            "bank_balance": bank_balance,
+            "bank_balance": 0.0 if hide_bank else bank_balance,
+            "hide_bank_balance": hide_bank,
             "currency": currency,
             "currency_symbol": symbol,
             "company_name": company.name if company else ""
@@ -1141,6 +1189,20 @@ class FrontendCompanyCreateView(APIView):
         if AccountsCompany.objects.filter(name__iexact=name).exists():
             return Response({'error': f'Company "{name}" already exists! Duplicate names are not allowed.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        req_user = _resolve_gateway_user(request)
+        if req_user and not req_user.is_superuser:
+            prof_chk = UserProfile.objects.filter(user=req_user).select_related('company').first()
+            has_existing_comp = bool(prof_chk and prof_chk.company_id)
+            is_owner = AccountsCompany.objects.filter(owner_group=req_user).exists()
+            if has_existing_comp and not is_owner:
+                return Response({'error': 'Only the Primary Company Owner can create new group companies.'}, status=status.HTTP_403_FORBIDDEN)
+        prev_owner = None
+        if req_user:
+            if AccountsCompany.objects.filter(owner_group=req_user).exists():
+                prev_owner = req_user
+            else:
+                prof_tmp = UserProfile.objects.filter(user=req_user).select_related('company').first()
+                prev_owner = getattr(prof_tmp.company, 'owner_group', None) if (prof_tmp and prof_tmp.company) else req_user
         company = AccountsCompany.objects.create(
             name=name,
             default_currency=currency,
@@ -1148,10 +1210,9 @@ class FrontendCompanyCreateView(APIView):
             country=country,
             address=address,
             tax_id=gstin,
-            business_type=business_type
+            business_type=business_type,
+            owner_group=prev_owner or req_user,
         )
-
-        req_user = _resolve_gateway_user(request)
         user_payload = None
         if req_user:
             prof, _ = UserProfile.objects.get_or_create(user=req_user)

@@ -1,7 +1,7 @@
 from accounts.views import MakerCheckerApprovalAPIView
 from django.urls import path
 from . import views
-from .unit_ops_views import UnitPettyCashAPIView, UnitWorkerDirectoryAPIView, DepartmentRequestListCreateAPIView, DepartmentRequestDetailAPIView, DepartmentRequestResolveAPIView
+from .unit_ops_views import UnitPettyCashAPIView, UnitWorkerDirectoryAPIView, DepartmentRequestListCreateAPIView, DepartmentRequestDetailAPIView, DepartmentRequestResolveAPIView, ApprovalLimitSettingAPIView, DocumentQueryFlagAPIView
 from .capital_banking_views import BankAccountListCreateAPIView, PartnerListCreateAPIView, PartnerTransactionAPIView, LoanListCreateAPIView, LoanRepayAPIView, BankTransferAPIView, FixedAssetPurchaseAPIView
 from .unit_ops_views import UnitPettyCashAPIView, UnitWorkerDirectoryAPIView, DepartmentRequestListCreateAPIView, DepartmentRequestDetailAPIView, DepartmentRequestResolveAPIView
 
@@ -30,6 +30,8 @@ urlpatterns = [
     path('requests/', DepartmentRequestListCreateAPIView.as_view(), name='dept-requests'),
     path('requests/<int:pk>/', DepartmentRequestDetailAPIView.as_view(), name='dept-request-detail'),
     path('requests/<int:pk>/resolve/', DepartmentRequestResolveAPIView.as_view(), name='dept-request-resolve'),
+    path('approval-limits/', ApprovalLimitSettingAPIView.as_view(), name='approval-limits'),
+    path('query-flags/', DocumentQueryFlagAPIView.as_view(), name='query-flags'),
     path('company-branding/', views.CompanyBrandingAPIView.as_view(), name='company-branding'),
     path('manage/company/list/', views.AccountsCompanyListView.as_view(), name='manage-company-list'),
     path('manage/company/switch/', views.AccountsCompanySwitchView.as_view(), name='manage-company-switch'),

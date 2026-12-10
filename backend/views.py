@@ -94,14 +94,30 @@ class RBACUserManagementView(APIView):
         include_all = request.query_params.get('include_all') == '1'
         qs = UserProfile.objects.select_related('user', 'company', 'assigned_unit').order_by('is_approved', 'id')
         comp_filter = request.query_params.get('company_id') or request.headers.get('X-Company-Id')
+        from django.db.models import Q as _Q
+        from core_org.models import UserCompanyAccess as _UCA
+        active_comp_id = int(comp_filter) if (comp_filter and str(comp_filter).isdigit()) else None
         if req_user and not req_user.is_superuser:
             admin_prof = UserProfile.objects.filter(user=req_user).first()
-            if admin_prof and admin_prof.company_id:
-                qs = qs.filter(company_id=admin_prof.company_id)
-            else:
-                qs = qs.none()
-        elif comp_filter and str(comp_filter).isdigit():
-            qs = qs.filter(company_id=int(comp_filter))
+            target_cid = active_comp_id or (admin_prof.company_id if admin_prof else None)
+        else:
+            target_cid = active_comp_id
+
+        if target_cid:
+            t_comp = Company.objects.filter(id=target_cid).first()
+            uca_user_ids = list(_UCA.objects.filter(company__name__iexact=t_comp.name).values_list('user_id', flat=True)) if t_comp else []
+            owner_uid = getattr(t_comp, 'owner_group_id', None) if t_comp else None
+            # Verify caller itself has access to target_cid
+            if req_user and not req_user.is_superuser:
+                admin_prof = UserProfile.objects.filter(user=req_user).first()
+                if (not admin_prof or admin_prof.company_id != target_cid) and req_user.id not in uca_user_ids and req_user.id != owner_uid:
+                    return Response({'error': 'Access denied for this company.'}, status=status.HTTP_403_FORBIDDEN)
+            q_comp = _Q(company_id=target_cid) | _Q(user_id__in=uca_user_ids)
+            if owner_uid:
+                q_comp |= _Q(user_id=owner_uid)
+            qs = qs.filter(q_comp).distinct()
+        elif req_user and not req_user.is_superuser:
+            qs = qs.none()
         if not include_all:
             qs = qs.filter(is_approved=False)
         users_list = []
@@ -146,6 +162,7 @@ class RBACUserManagementView(APIView):
                 'is_active': u.is_active,
                 'custom_permissions': getattr(p, 'custom_permissions', []) or [],
                 'is_superuser': u.is_superuser,
+                'is_main_owner': bool(u.is_superuser or (t_comp and getattr(t_comp, 'owner_group_id', None) == u.id) or (p.company and getattr(p.company, 'owner_group_id', None) == u.id)),
                 'date_joined': u.date_joined.strftime('%Y-%m-%d') if u.date_joined else '',
             })
         return Response(users_list, status=status.HTTP_200_OK)
@@ -173,7 +190,8 @@ class RBACUserManagementView(APIView):
             _cp_app = dict(profile.custom_permissions) if isinstance(profile.custom_permissions, dict) else {'allowed': profile.custom_permissions or [], 'revoked': []}
             _cp_app['profile_verified'] = True
             profile.custom_permissions = _cp_app
-            if data.get('role'):
+            is_protected_owner = bool(profile.user.is_superuser or Company.objects.filter(owner_group=profile.user).exists())
+            if data.get('role') and not is_protected_owner:
                 profile.role = data.get('role')
             if isinstance(data.get('custom_permissions'), (list, dict)):
                 incoming_cp = data.get('custom_permissions')
@@ -256,9 +274,9 @@ class RBACUserManagementView(APIView):
             if not is_caller_super:
                 return Response({'error': 'Only Superadmin / Owner can deactivate or reactivate users.'}, status=status.HTTP_403_FORBIDDEN)
             u = profile.user
-            target_role = str(profile.role or '').strip().upper()
-            if u.is_superuser or target_role in ('ADMIN', 'SUPERADMIN') or (req_user and u.id == req_user.id):
-                return Response({'error': 'Superadmin accounts cannot be deactivated.'}, status=status.HTTP_400_BAD_REQUEST)
+            is_target_main_owner = bool(u.is_superuser or Company.objects.filter(owner_group=u).exists())
+            if is_target_main_owner or (req_user and u.id == req_user.id):
+                return Response({'error': 'Primary Company Owner / Superadmin accounts cannot be deactivated.'}, status=status.HTTP_400_BAD_REQUEST)
             if act == 'deactivate':
                 u.is_active = False
                 u.set_password(secrets.token_urlsafe(18))
@@ -278,6 +296,30 @@ class RBACUserManagementView(APIView):
                 profile.custom_permissions = {'allowed': [], 'revoked': [], 'profile_verified': True}
                 profile.save(update_fields=['is_approved', 'custom_permissions'])
                 return Response({'message': f'User "{u.username}" re-activated with new temporary password!'}, status=status.HTTP_200_OK)
+
+        if action == 'grant-company-access' or data.get('action') == 'grant_company_access':
+            from core_org.models import Company as OrgCompany, UserCompanyAccess
+            cid = data.get('company_id') or request.headers.get('X-Company-Id')
+            comp = Company.objects.filter(id=cid).first() if (cid and str(cid).isdigit()) else None
+            if not comp:
+                return Response({'error': 'Active company is required.'}, status=status.HTTP_400_BAD_REQUEST)
+            role_up = str(profile.role or '').strip().upper()
+            if role_up not in ('ADMIN', 'OWNER', 'CA', 'CEO', 'GM', 'HEADOFFICE (CA)', 'HO'):
+                return Response({'error': 'Multi-company access is restricted to Owner/Admin, CA, CEO, or GM roles only.'}, status=status.HTTP_400_BAD_REQUEST)
+            org_c, _ = OrgCompany.objects.get_or_create(name=comp.name, defaults={'company_code': getattr(comp, 'display_code', None) or f'TallyBIZ-{comp.id}', 'currency': getattr(comp, 'default_currency', 'INR') or 'INR'})
+            UserCompanyAccess.objects.update_or_create(user=profile.user, company=org_c, defaults={'role': role_up})
+            return Response({'message': f'Granted {comp.name} access to @{profile.user.username} ({profile.role})!'}, status=status.HTTP_200_OK)
+
+        if action == 'revoke-company-access' or data.get('action') == 'revoke_company_access':
+            from core_org.models import UserCompanyAccess
+            cid = data.get('company_id') or request.headers.get('X-Company-Id')
+            comp = Company.objects.filter(id=cid).first() if (cid and str(cid).isdigit()) else None
+            if not comp:
+                return Response({'error': 'Active company is required.'}, status=status.HTTP_400_BAD_REQUEST)
+            if profile.company_id == comp.id or getattr(comp, 'owner_group_id', None) == profile.user_id or profile.user.is_superuser:
+                return Response({'error': 'Group Owner / Admin cannot be removed from company access.'}, status=status.HTTP_400_BAD_REQUEST)
+            UserCompanyAccess.objects.filter(user=profile.user, company__name__iexact=comp.name).delete()
+            return Response({'message': f'Revoked {comp.name} access from @{profile.user.username}.'}, status=status.HTTP_200_OK)
 
         if action in ['reject', 'delete'] or data.get('action') == 'reject':
             u = profile.user
@@ -429,17 +471,16 @@ class RBACCreateStaffView(APIView):
         if User.objects.filter(username__iexact=username).exists():
             return Response({'error': f'User ID "{username}" already exists.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        target_company = None
+        cid = data.get('company_id') or request.headers.get('X-Company-Id')
+        if not cid or not str(cid).isdigit():
+            return Response({'error': 'Active company_id is required. Please enter a company from Company Gateway first.'}, status=status.HTTP_400_BAD_REQUEST)
+        target_company = Company.objects.filter(id=int(cid)).first()
         if req_user and not req_user.is_superuser:
             admin_prof = UserProfile.objects.filter(user=req_user).first()
-            target_company = admin_prof.company if admin_prof else None
-        else:
-            cid = data.get('company_id')
-            if cid and str(cid).isdigit():
-                target_company = Company.objects.filter(id=int(cid)).first()
-            if not target_company and req_user:
-                admin_prof = UserProfile.objects.filter(user=req_user).first()
-                target_company = admin_prof.company if admin_prof else Company.objects.first()
+            from core_org.models import UserCompanyAccess
+            has_uca = target_company and UserCompanyAccess.objects.filter(user=req_user, company__name__iexact=target_company.name).exists()
+            if not target_company or (admin_prof and admin_prof.company_id != target_company.id and not has_uca):
+                return Response({'error': 'Unauthorized company selection.'}, status=status.HTTP_403_FORBIDDEN)
 
         if not target_company:
             return Response({'error': 'Admin company not found.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -448,9 +489,12 @@ class RBACCreateStaffView(APIView):
             username=username, email=email, password=temp_password,
             first_name=first_name or username, last_name=last_name, is_active=True,
         )
+        from accounts.models import BusinessUnit as _BU
+        au_id = data.get('assigned_unit_id')
+        au_obj = _BU.objects.filter(id=int(au_id)).first() if (au_id and str(au_id).isdigit()) else None
         UserProfile.objects.update_or_create(
             user=new_user,
-            defaults={'role': role, 'company': target_company, 'is_approved': True, 'custom_permissions': {'allowed': [], 'revoked': [], 'profile_verified': False}}
+            defaults={'role': role, 'company': target_company, 'assigned_unit': au_obj, 'is_approved': True, 'custom_permissions': {'allowed': [], 'revoked': [], 'profile_verified': False}}
         )
         org_comp = OrgCompany.objects.filter(id=target_company.id).first() or OrgCompany.objects.filter(name=target_company.name).first()
         OrgProf.objects.update_or_create(user=new_user, defaults={'phone': phone, 'is_approved': True, 'active_company': org_comp})
@@ -458,3 +502,66 @@ class RBACCreateStaffView(APIView):
             UserCompanyAccess.objects.get_or_create(user=new_user, company=org_comp, defaults={'role': role.upper().replace(' ', '_')})
 
         return Response({'message': f'Sub-user "{username}" created!', 'username': new_user.username, 'company_name': target_company.name}, status=status.HTTP_201_CREATED)
+
+
+class CrossCompanyAccessDirectoryView(APIView):
+    permission_classes = [IsCompanyAdmin]
+
+    def get(self, request):
+        from core_org.models import UserCompanyAccess
+        cid = request.query_params.get('company_id') or request.headers.get('X-Company-Id')
+        comp = Company.objects.filter(id=int(cid)).first() if (cid and str(cid).isdigit()) else None
+        if not comp:
+            return Response({'granted': [], 'eligible': []}, status=status.HTTP_200_OK)
+
+        MULTI_ROLES = ('ADMIN', 'OWNER', 'CA', 'CEO', 'GM', 'HEADOFFICE (CA)', 'HO')
+        granted_usernames = set()
+        granted = []
+
+        # Primary group owner (Admin) is permanently fixed in Approved Users; exclude from removable cross-company badges
+        owner_u = getattr(comp, 'owner_group', None)
+        if owner_u and not isinstance(owner_u, str):
+            granted_usernames.add(owner_u.username)
+
+        for acc in UserCompanyAccess.objects.filter(company__name__iexact=comp.name).select_related('user'):
+            if acc.user.username in granted_usernames:
+                continue
+            prof = UserProfile.objects.filter(user=acc.user).select_related('company').first()
+            acc_role_up = str((prof.role if prof else acc.role) or '').strip().upper()
+            # Keep multi-company roles visible even after switching active company; skip regular single-company staff
+            if prof and prof.company_id == comp.id and acc_role_up not in MULTI_ROLES:
+                continue
+            home_c = Company.objects.filter(owner_group=acc.user).order_by('id').first() or (prof.company if prof else None)
+            if home_c and home_c.id == comp.id and acc_role_up not in MULTI_ROLES:
+                continue
+            granted_usernames.add(acc.user.username)
+            granted.append({
+                'profile_id': prof.id if prof else acc.user.id,
+                'user_id': acc.user.id,
+                'username': acc.user.username,
+                'full_name': f"{acc.user.first_name} {acc.user.last_name}".strip() or acc.user.username,
+                'role': prof.role if prof else acc.role,
+                'home_company': home_c.name if home_c else 'Group Company',
+            })
+
+        eligible = []
+        comp_owner_id = getattr(comp, 'owner_group_id', None)
+        for prof in UserProfile.objects.select_related('user', 'company').filter(is_approved=True):
+            if prof.company_id == comp.id or prof.user.username in granted_usernames:
+                continue
+            # Strictly isolate by owner_group so external owners (Yoyo, Mitry) never appear in Patel Group
+            prof_owner_id = getattr(prof.company, 'owner_group_id', None) if prof.company else None
+            if comp_owner_id and prof_owner_id != comp_owner_id:
+                continue
+            r_up = str(prof.role or '').strip().upper()
+            if r_up in MULTI_ROLES:
+                eligible.append({
+                    'profile_id': prof.id,
+                    'user_id': prof.user.id,
+                    'username': prof.user.username,
+                    'full_name': f"{prof.user.first_name} {prof.user.last_name}".strip() or prof.user.username,
+                    'role': prof.role,
+                    'home_company': prof.company.name if prof.company else 'Unassigned',
+                })
+
+        return Response({'company_name': comp.name, 'granted': granted, 'eligible': eligible}, status=status.HTTP_200_OK)
