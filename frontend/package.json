@@ -54,11 +54,12 @@
       "icon": "public/pwa-512x512.png"
     },
     "nsis": {
-      "oneClick": false,
+      "oneClick": true,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "TallyBIZ ERP"
+      "shortcutName": "TallyBIZ ERP",
+      "perMachine": false
     }
   }
 }
