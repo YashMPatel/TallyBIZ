@@ -1,4 +1,3 @@
-import { AppVersionBanner } from './AppVersionBanner';
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   ShoppingCart,
@@ -403,8 +402,6 @@ export const ModuleHub: React.FC<ModuleHubProps> = ({
 
   return (
     <div style={{ maxWidth: '1340px', margin: '0 auto', padding: '20px 24px 36px 24px' }}>
-      <AppVersionBanner compact />
-
       {/* Gateway Header Banner */}
       <div
         style={{

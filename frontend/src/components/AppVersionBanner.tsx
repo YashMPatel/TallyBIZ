@@ -21,7 +21,10 @@ function isNewerVersion(remote: string, current: string): boolean {
   return false;
 }
 
-export const AppVersionBanner: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
+export const AppVersionBanner: React.FC<{ compact?: boolean; inline?: boolean }> = ({
+  compact = false,
+  inline = false,
+}) => {
   const currentVersion = pkg.version || '1.1.0';
   const [remoteInfo, setRemoteInfo] = useState<RemoteVersionInfo | null>(null);
   const [installing, setInstalling] = useState(false);
@@ -74,6 +77,62 @@ export const AppVersionBanner: React.FC<{ compact?: boolean }> = ({ compact = fa
       setInstalling(false);
     }
   };
+
+  if (inline) {
+    if (remoteInfo) {
+      return (
+        <button
+          type="button"
+          disabled={installing}
+          onClick={handleInstall}
+          title={remoteInfo.releaseNotes || `Install latest version v${remoteInfo.version}`}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '6px',
+            background: 'linear-gradient(90deg, #f59e0b 0%, #d97706 100%)',
+            color: '#ffffff',
+            border: '1px solid #b45309',
+            borderRadius: '999px',
+            padding: '4px 12px',
+            fontSize: '11.5px',
+            fontWeight: 800,
+            cursor: installing ? 'wait' : 'pointer',
+            boxShadow: '0 2px 8px rgba(217, 119, 6, 0.35)',
+          }}
+        >
+          <DownloadCloud size={13} />
+          <span>
+            {installing
+              ? 'Downloading...'
+              : `Update Available: v${remoteInfo.version} — Install Now`}
+          </span>
+        </button>
+      );
+    }
+
+    return (
+      <span
+        title="Running latest TallyBIZ ERP release"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '5px',
+          fontSize: '11.5px',
+          fontWeight: 800,
+          color: '#065f46',
+          background: 'linear-gradient(90deg, #d1fae5 0%, #a7f3d0 100%)',
+          border: '1px solid #34d399',
+          padding: '3px 10px',
+          borderRadius: '999px',
+          boxShadow: '0 1px 4px rgba(16, 185, 129, 0.18)',
+        }}
+      >
+        <CheckCircle2 size={13} style={{ color: '#059669' }} />
+        <span>v{currentVersion} • Latest</span>
+      </span>
+    );
+  }
 
   if (remoteInfo) {
     return (
@@ -139,17 +198,17 @@ export const AppVersionBanner: React.FC<{ compact?: boolean }> = ({ compact = fa
         alignItems: 'center',
         gap: '6px',
         fontSize: '11.5px',
-        fontWeight: 700,
-        color: '#475569',
-        background: '#f1f5f9',
-        border: '1px solid #cbd5e1',
-        padding: '4px 10px',
+        fontWeight: 800,
+        color: '#065f46',
+        background: '#d1fae5',
+        border: '1px solid #34d399',
+        padding: '4px 11px',
         borderRadius: '999px',
         marginBottom: compact ? '10px' : '12px',
       }}
     >
-      <CheckCircle2 size={13} style={{ color: '#16a34a' }} />
-      <span>App Version: v{currentVersion} (Up to date)</span>
+      <CheckCircle2 size={13} style={{ color: '#059669' }} />
+      <span>App Version: v{currentVersion} (Latest)</span>
     </div>
   );
 };

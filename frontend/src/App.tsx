@@ -37,6 +37,7 @@ import { useTallyNavigation } from './hooks/useTallyNavigation';
 import { QuitConfirmModal } from './components/QuitConfirmModal';
 import { CompanyGateway } from './components/CompanyGateway';
 import { ModuleHub } from './components/ModuleHub';
+import { AppVersionBanner } from './components/AppVersionBanner';
 import { UnitOperationsTab } from './components/tabs/UnitOperationsTab';
 import { CapitalLoansTab } from './components/tabs/CapitalLoansTab';
 import { BankAccountsTab } from './components/tabs/BankAccountsTab';
@@ -1362,6 +1363,7 @@ function MainERPApp() {
             <span style={{ fontSize: '15px', fontWeight: 800, color: '#0f172a', letterSpacing: '0.3px' }}>
               {activeTab === 'menu' ? 'GATEWAY MENU' : activeTab.toUpperCase().replace(/[-_]/g, ' ')}
             </span>
+            {activeTab === 'menu' && <AppVersionBanner inline />}
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px', position: 'relative' }}>

@@ -8,7 +8,38 @@
     <title>TallyBIZ ERP</title>
     <link rel="apple-touch-icon" href="/pwa-192x192.png" />
     <meta name="description" content="TallyBIZ ERP — Multi-Division Accounting, Inventory, Manufacturing & Payroll Management" />
-  </head>
+  
+  <style id="tallybiz-responsive-tables">
+    #sales-invoices-register,
+    .responsive-table-wrap {
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    #sales-invoices-register table th,
+    #sales-invoices-register table td {
+      padding: 9px 10px !important;
+      white-space: nowrap;
+    }
+    #sales-invoices-register table thead th {
+      position: sticky;
+      top: 0;
+      z-index: 5;
+      background: #f8fafc;
+    }
+    #sales-invoices-register table th:last-child,
+    #sales-invoices-register table td:last-child {
+      position: sticky;
+      right: 0;
+      z-index: 4;
+      background: #ffffff;
+      box-shadow: -3px 0 6px rgba(15, 23, 42, 0.05);
+    }
+    #sales-invoices-register table thead th:last-child {
+      background: #f8fafc;
+      z-index: 6;
+    }
+  </style>
+</head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
