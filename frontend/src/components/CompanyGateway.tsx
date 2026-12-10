@@ -1,3 +1,4 @@
+import { AppVersionBanner } from './AppVersionBanner';
 import { API_BASE } from '../utils/erpHelpers';
 import { loadCachedCompanies, saveCachedCompanies } from '../db/tallybizDb';
 import React, { useState, useEffect, useRef } from 'react';
@@ -317,6 +318,7 @@ Existing data in "${selComp.name}" will be replaced. Other companies will NOT be
         )}
 
         <div style={{ padding: '18px 22px' }}>
+          <AppVersionBanner compact />
           {!showCreateForm ? (
             <>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>

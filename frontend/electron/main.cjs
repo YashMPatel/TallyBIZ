@@ -1,5 +1,8 @@
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, shell, ipcMain } = require('electron');
 const path = require('path');
+const fs = require('fs');
+const https = require('https');
+const http = require('http');
 
 function createMainWindow() {
   const win = new BrowserWindow({
@@ -14,6 +17,7 @@ function createMainWindow() {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      preload: path.join(__dirname, 'preload.cjs'),
     },
   });
 
@@ -48,6 +52,48 @@ function createMainWindow() {
     return { action: 'allow' };
   });
 }
+
+// Download installer .exe and open it automatically
+ipcMain.handle('download-and-install-update', async (_event, downloadUrl) => {
+  return new Promise((resolve) => {
+    try {
+      const fileName = path.basename(new URL(downloadUrl).pathname) || 'TallyBIZ-ERP-Setup.exe';
+      const destPath = path.join(app.getPath('downloads'), fileName);
+      const client = downloadUrl.startsWith('https') ? https : http;
+
+      const file = fs.createWriteStream(destPath);
+      client
+        .get(downloadUrl, (response) => {
+          if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
+            file.close();
+            shell.openExternal(response.headers.location);
+            resolve({ ok: true, openedExternal: true });
+            return;
+          }
+          if (response.statusCode !== 200) {
+            file.close();
+            shell.openExternal(downloadUrl);
+            resolve({ ok: true, openedExternal: true });
+            return;
+          }
+          response.pipe(file);
+          file.on('finish', async () => {
+            file.close();
+            await shell.openPath(destPath);
+            resolve({ ok: true, path: destPath });
+          });
+        })
+        .on('error', () => {
+          file.close();
+          shell.openExternal(downloadUrl);
+          resolve({ ok: true, openedExternal: true });
+        });
+    } catch {
+      shell.openExternal(downloadUrl);
+      resolve({ ok: true, openedExternal: true });
+    }
+  });
+});
 
 app.whenReady().then(() => {
   createMainWindow();
