@@ -42,6 +42,20 @@ export interface OfflineVoucher {
   createdAt: number;
 }
 
+export interface CachedAuthUser {
+  usernameKey: string; // lowercase username or email
+  passwordHash: string;
+  token: string;
+  user: any;
+  savedAt: number;
+}
+
+export interface CachedCompanyItem {
+  id: string;
+  data: any;
+  updatedAt: number;
+}
+
 class TallyBizDatabase extends Dexie {
   customers!: Table<CachedRecord<Customer>, string>;
   suppliers!: Table<CachedRecord<Supplier>, string>;
@@ -53,6 +67,8 @@ class TallyBizDatabase extends Dexie {
   stockLedger!: Table<CachedRecord<StockLedgerRow>, string>;
   snapshots!: Table<CompanySnapshot, number>;
   offlineVouchers!: Table<OfflineVoucher, number>;
+  authCache!: Table<CachedAuthUser, string>;
+  companiesCache!: Table<CachedCompanyItem, string>;
 
   constructor() {
     super('TallyBIZ_ERP_DB');
@@ -68,10 +84,103 @@ class TallyBizDatabase extends Dexie {
       snapshots: 'companyId',
       offlineVouchers: '++id, companyId, status, createdAt',
     });
+    this.version(2).stores({
+      customers: 'key, companyId',
+      suppliers: 'key, companyId',
+      items: 'key, companyId',
+      salesInvoices: 'key, companyId',
+      purchaseInvoices: 'key, companyId',
+      payments: 'key, companyId',
+      glEntries: 'key, companyId',
+      stockLedger: 'key, companyId',
+      snapshots: 'companyId',
+      offlineVouchers: '++id, companyId, status, createdAt',
+      authCache: 'usernameKey',
+      companiesCache: 'id',
+    });
   }
 }
 
 export const tallybizDb = new TallyBizDatabase();
+
+async function hashSecret(raw: string): Promise<string> {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+      return Array.from(new Uint8Array(buf))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {}
+  return btoa(unescape(encodeURIComponent(raw)));
+}
+
+export async function saveOfflineCredentials(
+  loginInput: string,
+  password: string,
+  token: string,
+  user: any
+): Promise<void> {
+  try {
+    const passwordHash = await hashSecret(password);
+    const keys = new Set<string>();
+    if (loginInput.trim()) keys.add(loginInput.trim().toLowerCase());
+    if (user?.username) keys.add(String(user.username).trim().toLowerCase());
+    if (user?.email) keys.add(String(user.email).trim().toLowerCase());
+
+    const records: CachedAuthUser[] = Array.from(keys).map((k) => ({
+      usernameKey: k,
+      passwordHash,
+      token: token || 'offline.local.jwt',
+      user,
+      savedAt: Date.now(),
+    }));
+    await tallybizDb.authCache.bulkPut(records);
+  } catch (err) {
+    console.warn('Failed to cache offline credentials:', err);
+  }
+}
+
+export async function verifyOfflineCredentials(
+  loginInput: string,
+  password: string
+): Promise<{ token: string; user: any } | null> {
+  try {
+    const key = loginInput.trim().toLowerCase();
+    if (!key || !password) return null;
+    const found = await tallybizDb.authCache.get(key);
+    if (!found) return null;
+    const candidateHash = await hashSecret(password);
+    if (candidateHash !== found.passwordHash) return null;
+    return { token: found.token, user: found.user };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCachedCompanies(list: any[]): Promise<void> {
+  if (!Array.isArray(list) || list.length === 0) return;
+  try {
+    const now = Date.now();
+    await tallybizDb.companiesCache.clear();
+    await tallybizDb.companiesCache.bulkPut(
+      list.map((c) => ({
+        id: String(c.id),
+        data: c,
+        updatedAt: now,
+      }))
+    );
+  } catch {}
+}
+
+export async function loadCachedCompanies(): Promise<any[]> {
+  try {
+    const rows = await tallybizDb.companiesCache.toArray();
+    return rows.map((r) => r.data);
+  } catch {
+    return [];
+  }
+}
 
 function wrapRecords<T extends { id?: number }>(companyId: number, rows: T[]): CachedRecord<T>[] {
   const now = Date.now();

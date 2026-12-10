@@ -1,7 +1,16 @@
 import type { CSSProperties } from 'react';
 import type { SalesInvoice, PurchaseInvoice, PaymentEntry } from '../types/erp';
 
-export const API_BASE = 'http://127.0.0.1:8000/api';
+export const API_BASE = (() => {
+  try {
+    const custom = typeof localStorage !== 'undefined' ? localStorage.getItem('custom_api_base') : null;
+    if (custom && custom.trim()) return custom.trim().replace(/\/$/, '');
+    if (typeof window !== 'undefined' && window.location.protocol === 'file:') {
+      return 'https://tallybiz.yantresh.com/api';
+    }
+  } catch {}
+  return 'http://127.0.0.1:8000/api';
+})();
 
 
 export type DashboardSummary = {

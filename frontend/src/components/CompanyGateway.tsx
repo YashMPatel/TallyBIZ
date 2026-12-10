@@ -1,4 +1,5 @@
 import { API_BASE } from '../utils/erpHelpers';
+import { loadCachedCompanies, saveCachedCompanies } from '../db/tallybizDb';
 import React, { useState, useEffect, useRef } from 'react';
 import { Building2, PlusCircle, Download, Upload, LogOut, CheckCircle2, AlertCircle, ArrowRight } from 'lucide-react';
 
@@ -39,6 +40,10 @@ export const CompanyGateway: React.FC<CompanyGatewayProps> = ({
   }, [propCompanies]);
 
   const fetchLiveCompanies = async () => {
+    const cached = await loadCachedCompanies();
+    if (cached.length > 0) {
+      setCompanies((prev) => (prev.length > 0 ? prev : cached));
+    }
     try {
       const rawUser = localStorage.getItem('user_data') || localStorage.getItem('rbac_user');
       const uObj = rawUser ? JSON.parse(rawUser) : null;
@@ -47,14 +52,19 @@ export const CompanyGateway: React.FC<CompanyGatewayProps> = ({
       if (uObj?.id) params.append('user_id', String(uObj.id));
       if (uObj?.username) params.append('username', uObj.username);
       const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-      const res = await fetch(`/api/accounts/companies/?${params.toString()}`, { headers });
+      const res = await fetch(`${API_BASE}/accounts/companies/?${params.toString()}`, { headers });
       if (res.ok) {
         const list = await res.json();
         if (Array.isArray(list)) {
           setCompanies(list);
+          void saveCachedCompanies(list);
         }
       }
-    } catch {}
+    } catch {
+      if (cached.length > 0) {
+        setCompanies(cached);
+      }
+    }
   };
   const [showCreateForm, setShowCreateForm] = useState<boolean>(false);
   const [compName, setCompName] = useState('');

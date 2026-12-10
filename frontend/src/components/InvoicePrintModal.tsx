@@ -86,6 +86,7 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
   if (!invoice) return null;
 
   const handlePrint = () => {
+    if (targetFileName) document.title = targetFileName;
     window.print();
   };
 
@@ -95,7 +96,7 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({
 
     const opt: any = {
       margin: [8, 8, 8, 8],
-      filename: `${docPrefix}_${invoice.invoice_number}${copySuffix}.pdf`,
+      filename: `${targetFileName || `${docPrefix}_${invoice.invoice_number}${copySuffix}`}.pdf`,
       image: { type: 'jpeg', quality: 0.98 },
       html2canvas: { scale: 2, useCORS: true, logging: false },
       jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },

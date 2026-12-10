@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { InstallShareModal } from './InstallShareModal';
+import { saveOfflineCredentials, verifyOfflineCredentials } from '../db/tallybizDb';
+import { isNetworkFailure } from '../db/offlineSyncEngine';
 import { useAuth } from '../context/AuthContext';
 import { API_BASE } from '../utils/erpHelpers';
 
@@ -385,10 +387,23 @@ export const Login: React.FC = () => {
         throw new Error(data.error || 'Login failed. Please check credentials.');
       }
 
-      localStorage.setItem('access_token', data.access || data.token || '');
-      localStorage.setItem('token', data.access || data.token || '');
-      login(data.access, data.user);
+      const accessTok = data.access || data.token || '';
+      localStorage.setItem('access_token', accessTok);
+      localStorage.setItem('token', accessTok);
+      await saveOfflineCredentials(username, password, accessTok, data.user);
+      login(accessTok, data.user);
     } catch (err: any) {
+      if (isNetworkFailure(err)) {
+        const offlineAuth = await verifyOfflineCredentials(username, password);
+        if (offlineAuth) {
+          localStorage.setItem('access_token', offlineAuth.token);
+          localStorage.setItem('token', offlineAuth.token);
+          login(offlineAuth.token, offlineAuth.user);
+          return;
+        }
+        setError('Offline Mode: No cached login found for this user on this device. Connect to internet once to enable offline login.');
+        return;
+      }
       setError(err.message || 'Server error occurred');
     } finally {
       setLoading(false);
