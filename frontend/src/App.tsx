@@ -2012,6 +2012,12 @@ function MainERPApp() {
             <AccountsTab
               glEntries={glEntries}
               allPartyNames={allPartyNames}
+              customers={customers}
+              suppliers={suppliers}
+              partyOutstanding={partyOutstanding}
+              bankAccounts={bankAccountsList}
+              invoices={invoices}
+              purchases={purchases}
               glAccountFilter={glAccountFilter}
               setGlAccountFilter={setGlAccountFilter}
               glPartyFilter={glPartyFilter}
