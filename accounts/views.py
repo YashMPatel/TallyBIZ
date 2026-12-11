@@ -567,7 +567,9 @@ class GeneralLedgerAPIView(APIView):
                     return Response({'error': f'Invalid date: {d}'}, status=status.HTTP_400_BAD_REQUEST)
         filters = {'is_cancelled': False}
         if party and party != 'all':
-            filters['party'] = party
+            party_filter = party
+        else:
+            party_filter = None
         if from_date:
             filters['posting_date__gte'] = from_date
         if to_date:
@@ -578,58 +580,75 @@ class GeneralLedgerAPIView(APIView):
             if u_obj and u_obj.unit_type != 'HO':
                 filters['unit_id'] = int(unit_id)
 
-        try:
-            entries = GLEntry.objects.filter(**filters)
-            if ho_unit_filter is not None:
-                entries = entries.filter(
-                    Q(unit_id=ho_unit_filter) |
-                    Q(voucher_type__in=['Counter Receipt', 'Cash Received Voucher'])
-                )
-            if company:
-                entries = entries.filter(company=company)
+        entries = GLEntry.objects.filter(**filters).select_related('unit')
+        if party_filter:
+            entries = entries.filter(party__iexact=party_filter)
+        if ho_unit_filter is not None:
+            entries = entries.filter(
+                Q(unit_id=ho_unit_filter) |
+                Q(voucher_type__in=['Counter Receipt', 'Cash Received Voucher'])
+            )
+        if company:
+            entries = entries.filter(company=company)
 
-            # Universal Smart Drill-down
-            if account and account != 'all':
-                acc_lower = account.lower()
-                if any(k in acc_lower for k in ['purchase', 'cost of goods', 'cogs', 'stock received']):
-                    entries = entries.filter(
-                        Q(account__icontains='Purchase') | 
-                        Q(account__icontains='Stock Received') |
-                        Q(voucher_type='Purchase Invoice')
-                    )
-                elif 'sales' in acc_lower:
-                    entries = entries.filter(Q(account__icontains='Sales'))
-                elif 'debtor' in acc_lower or 'receivable' in acc_lower:
-                    entries = entries.filter(Q(account__icontains='Debtor'))
-                elif 'creditor' in acc_lower or 'payable' in acc_lower:
-                    entries = entries.filter(Q(account__icontains='Creditor'))
-                elif 'bank' in acc_lower or 'cash' in acc_lower:
-                    entries = entries.filter(account__regex=r'(?i)bank|cash')
-                elif 'itc' in acc_lower or 'input gst' in acc_lower:
-                    entries = entries.filter(account__icontains='Input GST')
-                elif 'output gst' in acc_lower:
-                    entries = entries.filter(account__icontains='Output GST')
-                else:
-                    entries = entries.filter(account__icontains=account)
+        # Exact account drill-down: never allow names such as
+        # "Bank - KOTAK Sales & Pur" to match a Sales Income ledger.
+        if account and account != 'all':
+            account_clean = str(account).strip()
+            exact_accounts = [account_clean]
+            acc_lower = account_clean.lower()
+            if acc_lower == 'sales income':
+                exact_accounts.append('Sales Income (Taxable)')
+                exact_accounts.append('Job Work Income')
+            elif acc_lower == 'purchases':
+                exact_accounts.append('Purchases (Taxable)')
+            account_query = Q()
+            for exact_account in exact_accounts:
+                account_query |= Q(account__iexact=exact_account)
+            entries = entries.filter(account_query)
 
-            entries = entries.order_by('posting_date', 'id')
-        except Exception:
-            entries = []
+        entries = list(entries.order_by('posting_date', 'id'))
 
         report = []
         running_balance = Decimal('0.00')
         is_filtered = bool(account and account != 'all')
+        voucher_totals = {}
+        for entry in entries:
+            key = (entry.company_id, entry.voucher_type, entry.voucher_no)
+            totals = voucher_totals.setdefault(key, {
+                'net_amount': Decimal('0.00'),
+                'tax_amount': Decimal('0.00'),
+                'gross_amount': Decimal('0.00'),
+            })
+            account_name = str(entry.account or '').strip().lower()
+            amount = entry.debit + entry.credit
+            if account_name in (
+                'sales income', 'sales income (taxable)', 'job work income',
+                'purchases', 'purchases (taxable)', 'sales return (taxable)',
+                'purchase return (taxable)',
+            ):
+                totals['net_amount'] += amount
+            if account_name in ('output gst', 'input gst'):
+                totals['tax_amount'] += amount
+            if account_name in ('debtors', 'debtors (customer receivables)', 'creditors', 'creditors (supplier payables)'):
+                totals['gross_amount'] += amount
 
         for row in entries:
             net_change = row.debit - row.credit
             if is_filtered:
-                if row.account in ['Creditors', 'Output GST', 'Sales Income', 'Job Work Income']:
+                credit_account = str(row.account or '').strip().lower()
+                if credit_account in ('creditors', 'output gst', 'sales income', 'sales income (taxable)', 'job work income'):
                     running_balance += (row.credit - row.debit)
                 else:
                     running_balance += (row.debit - row.credit)
                 row_bal = running_balance
             else:
                 row_bal = abs(net_change)
+            totals = voucher_totals.get((row.company_id, row.voucher_type, row.voucher_no), {
+                'net_amount': Decimal('0.00'),
+                'tax_amount': Decimal('0.00'),
+                'gross_amount': Decimal('0.00'),
+            })
 
             report.append({
                 'id': row.id,
@@ -643,6 +662,10 @@ class GeneralLedgerAPIView(APIView):
                 'remarks': row.remarks,
                 'unit_id': row.unit_id,
                 'unit_name': row.unit.name if getattr(row, 'unit', None) else 'Unassigned',
+                'division_name': row.unit.name if getattr(row, 'unit', None) else 'Unassigned',
+                'net_amount': float(totals['net_amount']),
+                'tax_amount': float(totals['tax_amount']),
+                'gross_amount': float(totals['gross_amount']),
                 'debit': float(row.debit),
                 'credit': float(row.credit),
                 'balance': float(row_bal)

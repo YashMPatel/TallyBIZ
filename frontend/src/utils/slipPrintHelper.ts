@@ -108,7 +108,7 @@ function renderSingleSlipHtml(slip: SlipData, defaultCompany: string): string {
 }
 
 export function printSlipsA4ThreePerPage(slips: SlipData[], options: PrintSlipsOptions = {}): void {
-  if (!slips?.length) { console.warn("printSlipsA4ThreePerPage: No slips provided."); return; }
+  if (!slips?.length) return;
 
   const title = escapeHtml(options.documentTitle || "Payment Slips");
   const defaultCompany = options.defaultCompanyName || "Receipt / Payment Voucher";

@@ -118,8 +118,9 @@ class UserProfile(models.Model):
         ('CEO', 'CEO'),
         ('GM', 'General Manager (GM)'),
         ('MANAGER', 'Manager'),
-        ('ACCOUNTS', 'Accounts & Treasury'),
-        ('SALES_PURCHASE', 'Sales & Purchase Dept'),
+        ('ACCOUNTANT', 'Accountant'),
+        ('STAFF', 'Division Staff'),
+        ('SALES_PURCHASE', 'Sales & Purchase Department'),
         ('FACTORY', 'Factory / Production Unit'),
         ('SALES_USER', 'Sales User'),
     )
@@ -424,5 +425,5 @@ def auto_provision_company_tenant(sender, instance, created, **kwargs):
         try:
             from backend.tenant_db import provision_tenant_tables
             provision_tenant_tables(instance.schema_name)
-        except Exception as e:
-            print(f"[Tenant Auto-Provision Warning] {instance.schema_name}: {e}")
+        except Exception:
+            pass

@@ -71,7 +71,13 @@ class UserCompanyAccess(models.Model):
     ROLE_CHOICES = (
         ('SUPER_ADMIN', 'Super Admin (All Companies Access)'),
         ('COMPANY_ADMIN', 'Company Admin'),
+        ('ADMIN', 'Owner / Admin'),
+        ('CEO', 'Chief Executive Officer'),
+        ('GM', 'General Manager'),
+        ('CA', 'Chartered Accountant'),
         ('MANAGER', 'Manager'),
+        ('ACCOUNTANT', 'Accountant'),
+        ('STAFF', 'Division Staff'),
         ('SALES_USER', 'Sales User (Invoices & Customers)'),
         ('PURCHASE_USER', 'Purchase User (Bills & Suppliers)'),
         ('ACCOUNTS_USER', 'Accounts User (Payments & Vouchers)'),

@@ -66,7 +66,7 @@ export const CompanySwitcher: React.FC<CompanySwitcherProps> = ({ onCompanyChang
           }
         }
       } catch (err) {
-        console.error('Failed to load companies in switcher:', err);
+        void err;
       } finally {
         setLoading(false);
       }

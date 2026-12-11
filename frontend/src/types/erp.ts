@@ -52,6 +52,19 @@ export interface GLEntryRow {
   debit: number;
   credit: number;
   balance: number;
+  unit_id?: number;
+  unit_name?: string;
+  division_name?: string;
+  net_amount?: number;
+  tax_amount?: number;
+  gross_amount?: number;
+}
+
+export interface VoucherNavigationRequest {
+  eventId: number;
+  voucherNo: string;
+  voucherType: string;
+  row: GLEntryRow;
 }
 
 export interface SalesInvoiceItem {

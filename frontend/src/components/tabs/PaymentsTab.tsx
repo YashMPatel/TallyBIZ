@@ -1,7 +1,7 @@
-import type { FC } from 'react';
+import { useEffect, type FC } from 'react';
 import { Printer, Trash2, Edit, Lock } from 'lucide-react';
 import { DataTable } from '../DataTable';
-import type { PaymentEntry } from '../../types/erp';
+import type { PaymentEntry, VoucherNavigationRequest } from '../../types/erp';
 
 interface PaymentsTabProps {
   payments: PaymentEntry[];
@@ -11,6 +11,8 @@ interface PaymentsTabProps {
   handleDeletePayment: (id: number, voucherNo: string) => void;
   onOpenReconciliation: () => void;
   setEditingId: (id: number | null) => void;
+  voucherNavigation?: VoucherNavigationRequest | null;
+  onVoucherNavigationHandled?: (eventId: number) => void;
 }
 
 export const PaymentsTab: FC<PaymentsTabProps> = ({
@@ -21,12 +23,35 @@ export const PaymentsTab: FC<PaymentsTabProps> = ({
   handleDeletePayment,
   onOpenReconciliation,
   setEditingId,
+  voucherNavigation,
+  onVoucherNavigationHandled,
 }) => {
   const symbol = localStorage.getItem('active_company_symbol') || '₹';
 
   const isUnitRequestEntry = (row: PaymentEntry) =>
     /^REQ-/i.test(String(row.reference_no || '').trim()) ||
     /Unit Expense|Worker Wages|Division/i.test(String(row.party_name || ''));
+
+  useEffect(() => {
+    if (!voucherNavigation) return;
+    const target = voucherNavigation.voucherNo.replace(/^#/, '').trim().toLowerCase();
+    const payment = payments.find((item) => String(item.voucher_no || '').replace(/^#/, '').trim().toLowerCase() === target);
+    if (!payment) return;
+    if (!isUnitRequestEntry(payment)) {
+      setEditingId(payment.id ?? null);
+      setPaymentForm(payment);
+      setShowPaymentModal(true);
+    }
+    onVoucherNavigationHandled?.(voucherNavigation.eventId);
+  }, [
+    voucherNavigation,
+    payments,
+    isUnitRequestEntry,
+    setEditingId,
+    setPaymentForm,
+    setShowPaymentModal,
+    onVoucherNavigationHandled,
+  ]);
 
   return (
     <div>

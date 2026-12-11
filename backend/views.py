@@ -400,9 +400,18 @@ class RBACInviteLinkView(APIView):
         username = (data.get('username') or '').strip()
         first_name = (data.get('first_name') or '').strip()
         last_name = (data.get('last_name') or '').strip()
-        role = (data.get('role') or 'Sales User').strip()
-        if role not in ('Sales User', 'Manager', 'Staff', 'Headoffice (CA)', 'ADMIN', 'MANAGER', 'SALES_USER', 'STAFF', 'HEADOFFICE (CA)', 'HO'):
-            role = 'Sales User'
+        role = str(data.get('role') or 'STAFF').strip()
+        role_aliases = {
+            'SALES USER': 'SALES_USER',
+            'SALES & PURCHASE': 'SALES_PURCHASE',
+            'ACCOUNTS': 'ACCOUNTANT',
+            'ACCOUNTS & TREASURY': 'ACCOUNTANT',
+            'OWNER': 'ADMIN',
+            'SUPERADMIN': 'ADMIN',
+        }
+        role = role_aliases.get(role.upper(), role.upper().replace(' ', '_'))
+        if role not in ('ADMIN', 'CA', 'CEO', 'GM', 'MANAGER', 'ACCOUNTANT', 'STAFF', 'SALES_PURCHASE', 'FACTORY', 'SALES_USER'):
+            role = 'STAFF'
 
         payload = {
             'company_id': comp.id,
@@ -439,7 +448,20 @@ class RBACCreateStaffView(APIView):
         last_name = str(data.get('last_name') or '').strip()
         email = str(data.get('email') or '').strip()
         phone = str(data.get('phone') or '').strip()
-        role = str(data.get('role') or 'Sales User').strip()
+        role = str(data.get('role') or 'STAFF').strip()
+        role_aliases = {
+            'SALES USER': 'SALES_USER',
+            'SALES & PURCHASE': 'SALES_PURCHASE',
+            'SALES_PURCHASE': 'SALES_PURCHASE',
+            'ACCOUNTS': 'ACCOUNTANT',
+            'ACCOUNTS & TREASURY': 'ACCOUNTANT',
+            'ACCOUNTING': 'ACCOUNTANT',
+            'SUPERADMIN': 'ADMIN',
+            'OWNER': 'ADMIN',
+        }
+        role = role_aliases.get(role.upper(), role.upper().replace(' ', '_'))
+        if role not in ('ADMIN', 'CA', 'CEO', 'GM', 'MANAGER', 'ACCOUNTANT', 'STAFF', 'SALES_PURCHASE', 'FACTORY', 'SALES_USER'):
+            role = 'STAFF'
 
         if not username:
             return Response({'error': 'Fixed User ID (Username) is required.'}, status=status.HTTP_400_BAD_REQUEST)

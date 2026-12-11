@@ -137,7 +137,7 @@ export async function saveOfflineCredentials(
     }));
     await tallybizDb.authCache.bulkPut(records);
   } catch (err) {
-    console.warn('Failed to cache offline credentials:', err);
+    throw err;
   }
 }
 
@@ -271,7 +271,7 @@ export async function saveMasterCache(companyId: number, payload: MasterCachePay
       }
     );
   } catch (err) {
-    console.warn('IndexedDB cache write skipped:', err);
+    void err;
   }
 }
 
@@ -327,7 +327,7 @@ export async function loadMasterCache(companyId: number): Promise<(MasterCachePa
       lastSyncedAt: snapshot?.lastSyncedAt,
     };
   } catch (err) {
-    console.warn('IndexedDB cache read failed:', err);
+    void err;
     return null;
   }
 }

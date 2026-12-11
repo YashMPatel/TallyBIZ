@@ -99,7 +99,7 @@ export const ReturnNotePrintModal: React.FC<ReturnNotePrintModalProps> = ({
                 jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' }
             }).from(element).save();
         } catch (error) {
-            console.error('Error downloading return note PDF:', error);
+            void error;
             setDownloadError('PDF download failed. Please try Print / Save PDF instead.');
         } finally {
             element.style.overflowY = originalOverflow;

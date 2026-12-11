@@ -1,4 +1,5 @@
 import { printSlipsA4ThreePerPage, numberToIndianRupeesWords } from "../../utils/slipPrintHelper";
+import { formatTreasurySplit } from '../../utils/glHelpers';
 import { enqueueOfflineVoucher, isNetworkFailure } from '../../db/offlineSyncEngine';
 import React, { useState, useEffect, useCallback } from 'react';
 import {
@@ -6,6 +7,7 @@ import {
   Plus, Users, Printer, Landmark, Edit3
 } from 'lucide-react';
 import { API_BASE, getErrorMessage } from '../../utils/erpHelpers';
+import type { VoucherNavigationRequest } from '../../types/erp';
 
 interface UnitOperationsTabProps {
   activeCompany: any;
@@ -14,6 +16,8 @@ interface UnitOperationsTabProps {
   user: any;
   onRefreshGlobal?: () => void;
   bankAccounts?: any[];
+  voucherNavigation?: VoucherNavigationRequest | null;
+  onVoucherNavigationHandled?: (eventId: number) => void;
 }
 
 interface PayrollRegionPreset {
@@ -58,6 +62,8 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
   user,
   onRefreshGlobal,
   bankAccounts: propBanks = [],
+  voucherNavigation,
+  onVoucherNavigationHandled,
 }) => {
   const [pettyData, setPettyData] = useState<{ transactions: any[]; unit_balances: any[]; total_balance: number }>({
     transactions: [],
@@ -269,7 +275,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
   const [scrapDesc, setScrapDesc] = useState('');
 
   // --- HO Resolve Controls & A4 Slip Printing ---
-  const [resolveModes, setResolveModes] = useState<Record<number, { mode: 'FUND_UNIT_BANK' | 'BANK' | 'CASH'; bankId: string }>>({});
+  const [resolveModes, setResolveModes] = useState<Record<number, { mode: 'FUND_UNIT_BANK' | 'BANK' | 'CASH'; bankId: string; salaryBankId?: string }>>({});
   const [printSlips, setPrintSlips] = useState<any[]>([]);
   const [printHeaderTitle, setPrintHeaderTitle] = useState('Voucher / Pay Slip');
   const [printLayout, setPrintLayout] = useState<'THREE_PART_A4' | 'ORIG_DUP_HALF' | 'BULK_3_PER_A4'>('THREE_PART_A4');
@@ -350,6 +356,20 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     setSalaryRows(items);
     setShowSalaryModal(true);
   };
+
+  useEffect(() => {
+    if (!voucherNavigation || !/^REQ-/i.test(voucherNavigation.voucherNo)) return;
+    const target = voucherNavigation.voucherNo.trim().toLowerCase();
+    const request = requests.find(
+      (item) => String(item.request_no || '').trim().toLowerCase() === target
+    );
+    if (!request) return;
+    setSearchTerm(request.request_no);
+    if (request.request_type === 'SALARY' && request.status === 'OPEN') {
+      openEditSalaryModal(request);
+    }
+    onVoucherNavigationHandled?.(voucherNavigation.eventId);
+  }, [voucherNavigation, requests, openEditSalaryModal, onVoucherNavigationHandled]);
 
   const submitSalarySheet = async (payDirectFromUnitBank: boolean) => {
     setErr('');
@@ -696,9 +716,10 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
 
   const handleResolveRequest = async (
     reqId: number,
-    action: 'APPROVE' | 'RECONFIRM' | 'PAY_AND_POST' | 'ACCEPT_CLEAR' | 'REJECT',
+    action: 'APPROVE' | 'RECONFIRM' | 'PAY_AND_POST' | 'PAY_SALARY' | 'ACCEPT_CLEAR' | 'REJECT',
     overrideMode?: 'FUND_UNIT_BANK' | 'BANK' | 'CASH',
-    customNote?: string
+    customNote?: string,
+    selectedBankId?: string
   ) => {
     setErr('');
     try {
@@ -706,6 +727,42 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
       const roleStr = String(user?.role || '');
       const modeCfg = resolveModes[reqId] || { mode: 'FUND_UNIT_BANK', bankId: String(banks[0]?.id || '') };
       const finalMode = overrideMode || modeCfg.mode;
+      const requestRow = requests.find((row: any) => row.id === reqId);
+      if (action === 'PAY_SALARY' && requestRow) {
+        const lineItems = Array.isArray(requestRow.line_items) ? requestRow.line_items : [];
+        const cashTotal = lineItems.reduce((total: number, item: any) =>
+          total + (String(item.payout_mode || 'BANK').toUpperCase() === 'CASH' ? Number(item.amount || 0) : 0), 0);
+        const bankTotal = lineItems.reduce((total: number, item: any) =>
+          total + (String(item.payout_mode || 'BANK').toUpperCase() !== 'CASH' ? Number(item.amount || 0) : 0), 0);
+        if (cashTotal > 0) {
+          const unitCash = pettyData.unit_balances.find((balance: any) =>
+            String(balance.unit_id) === String(requestRow.from_unit_id)
+          );
+          const availableCash = Number(unitCash?.available_cash_balance ?? unitCash?.credit_balance ?? 0);
+          if (availableCash < cashTotal) {
+            setErr('Insufficient Unit Petty Cash balance. Withdraw cash from Unit Bank first.');
+            return;
+          }
+        }
+        if (bankTotal > 0) {
+          const payoutBank = banks.find((bank: any) =>
+            String(bank.id) === String(selectedBankId || '')
+            && String(bank.unit_id || '') === String(requestRow.from_unit_id)
+          );
+          if (!payoutBank) {
+            setErr('Select an active Unit Bank account for this division.');
+            return;
+          }
+          const availableBank = Number(payoutBank.opening_balance || 0) + Number(payoutBank.current_balance || 0);
+          if (availableBank < bankTotal) {
+            setErr('Insufficient balance in selected Unit Bank account.');
+            return;
+          }
+        }
+      }
+      const targetUnitBank = banks.find((bank: any) =>
+        String(bank.unit_id || '') === String(requestRow?.from_unit_id || '')
+      );
       const res = await fetch(`${API_BASE}/accounts/requests/${reqId}/resolve/?company_id=${activeCompany.id}`, {
         method: 'POST',
         headers: {
@@ -716,7 +773,8 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
         body: JSON.stringify({
           action,
           payment_mode: finalMode,
-          bank_account_id: modeCfg.bankId || undefined,
+          bank_account_id: selectedBankId || modeCfg.bankId || undefined,
+          target_unit_bank_id: targetUnitBank?.id,
           resolved_by: user?.first_name ? `${user.first_name} ${user.last_name || ''}`.trim() : (user?.username || 'Authorized User'),
           resolution_note: customNote !== undefined ? customNote : (action === 'REJECT' ? 'Rejected' : ''),
         }),
@@ -914,6 +972,16 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
             {filteredHubRequests.map((r) => {
               const hasWorkerRows = Array.isArray(r.line_items) && r.line_items.length > 0;
               const curMode = resolveModes[r.id] || { mode: 'FUND_UNIT_BANK' as const, bankId: String(banks[0]?.id || '') };
+              const salaryBanks = banks.filter((bank: any) => String(bank.unit_id || '') === String(r.from_unit_id));
+              const headOfficeBanks = banks.filter((bank: any) =>
+                !bank.unit_id || String(bank.unit_name || '').toLowerCase().includes('head office')
+              );
+              const selectedHeadOfficeBankId = headOfficeBanks.some((bank: any) => String(bank.id) === String(curMode.bankId))
+                ? curMode.bankId
+                : String(headOfficeBanks[0]?.id || '');
+              const selectedSalaryBankId = salaryBanks.some((bank: any) => String(bank.id) === String(curMode.salaryBankId))
+                ? String(curMode.salaryBankId)
+                : String(salaryBanks[0]?.id || '');
               const bankSum = hasWorkerRows
                 ? r.line_items.filter((x: any) => String(x.payout_mode || 'BANK').toUpperCase() !== 'CASH').reduce((s: number, x: any) => s + Number(x.amount || 0), 0)
                 : Number(r.amount || 0);
@@ -951,7 +1019,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                       {r.details && <p style={{ margin: '0 0 6px 0', fontSize: '12px', color: '#475569' }}>{r.details}</p>}
                       {hasWorkerRows && (
                         <div style={{ fontSize: '12.5px', fontWeight: 700, color: '#334155', marginTop: '4px' }}>
-                          Treasury Split: <span style={{ color: '#0369a1' }}>Bank/UPI Transfer: {symbol}{bankSum.toFixed(2)}</span> &nbsp;|&nbsp; <span style={{ color: '#b45309' }}>Unit Cash Withdrawal: {symbol}{cashSum.toFixed(2)}</span>
+                          {r.request_type === 'SALARY' ? 'Planned worker payout:' : 'Treasury Split:'} <span style={{ color: '#0369a1' }}>Bank/UPI: {symbol}{bankSum.toFixed(2)}</span> &nbsp;|&nbsp; <span style={{ color: '#b45309' }}>{r.request_type === 'SALARY' ? 'Cash payout' : 'Unit Cash Withdrawal'}: {symbol}{cashSum.toFixed(2)}</span>
                         </div>
                       )}
                     </div>
@@ -1024,36 +1092,82 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                         {/* STEP 3-5: Accounts Department Payment & Auto-GL Posting + Re-Confirm Query */}
                         {isHOorAll && r.status === 'APPROVED' && (
                           <>
-                            <select
-                              value={curMode.bankId}
-                              onChange={(e) => setResolveModes({ ...resolveModes, [r.id]: { ...curMode, bankId: e.target.value } })}
-                              style={{ padding: '5px 7px', borderRadius: '5px', border: '1px solid #cbd5e1', fontSize: '12.5px' }}
-                            >
-                              {banks.map((bk: any) => (
-                                <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
-                              ))}
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK')}
-                              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#4f46e5', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
-                            >
-                              <Landmark size={13} /> Fund Unit Bank &amp; Post GL
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'BANK')}
-                              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#16a34a', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
-                            >
-                              <CheckCircle size={13} /> Complete Bank &amp; Post GL
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'CASH')}
-                              style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#d97706', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
-                            >
-                              Complete Cash &amp; Post GL
-                            </button>
+                            {r.request_type === 'SALARY' ? (
+                              <>
+                                <select
+                                  value={selectedHeadOfficeBankId}
+                                  onChange={(e) => setResolveModes({ ...resolveModes, [r.id]: { ...curMode, bankId: e.target.value } })}
+                                  aria-label="Head Office source bank"
+                                  style={{ padding: '5px 7px', borderRadius: '5px', border: '1px solid #cbd5e1', fontSize: '12.5px' }}
+                                >
+                                  {headOfficeBanks.map((bk: any) => (
+                                    <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK', undefined, selectedHeadOfficeBankId)}
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#4f46e5', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                                >
+                                  <Landmark size={13} /> Fund Unit Bank Only
+                                </button>
+                                {r.line_items.some((item: any) => String(item.payout_mode || 'BANK').toUpperCase() !== 'CASH') && (
+                                  <select
+                                    value={selectedSalaryBankId}
+                                    onChange={(e) => setResolveModes({
+                                      ...resolveModes,
+                                      [r.id]: { ...curMode, salaryBankId: e.target.value },
+                                    })}
+                                    aria-label="Unit Bank payout account"
+                                    style={{ padding: '5px 7px', borderRadius: '5px', border: '1px solid #cbd5e1', fontSize: '12.5px' }}
+                                  >
+                                    {salaryBanks.map((bk: any) => (
+                                      <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
+                                    ))}
+                                  </select>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleResolveRequest(r.id, 'PAY_SALARY', undefined, undefined, selectedSalaryBankId)}
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#16a34a', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                                >
+                                  <CheckCircle size={13} /> Pay
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <select
+                                  value={curMode.bankId}
+                                  onChange={(e) => setResolveModes({ ...resolveModes, [r.id]: { ...curMode, bankId: e.target.value } })}
+                                  style={{ padding: '5px 7px', borderRadius: '5px', border: '1px solid #cbd5e1', fontSize: '12.5px' }}
+                                >
+                                  {banks.map((bk: any) => (
+                                    <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK')}
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#4f46e5', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                                >
+                                  <Landmark size={13} /> Fund Unit Bank &amp; Post GL
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'BANK')}
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#16a34a', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                                >
+                                  <CheckCircle size={13} /> Complete Bank &amp; Post GL
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'CASH')}
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#d97706', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                                >
+                                  Complete Cash &amp; Post GL
+                                </button>
+                              </>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
@@ -1111,7 +1225,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
 
                   {r.resolution_note && r.status !== 'OPEN' && (
                     <div style={{ fontSize: '12px', color: '#15803d', marginTop: '7px', fontWeight: 600 }}>
-                      ✓ {r.resolution_note} (by {r.resolved_by})
+                      ✓ {formatTreasurySplit(r)} (by {r.resolved_by})
                     </div>
                   )}
                 </div>

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, type FC } from 'react';
 import { Plus, Download, Search, Printer, Edit2, Trash2 } from 'lucide-react';
 import { DataTable } from '../DataTable';
-import type { PurchaseInvoice } from '../../types/erp';
+import type { PurchaseInvoice, VoucherNavigationRequest } from '../../types/erp';
 import {
   getDueStatus,
   getNextPurchaseNumber,
@@ -24,6 +24,8 @@ interface BuyingTabProps {
   setShowPurchaseModal: (show: boolean) => void;
   setSelectedPurchaseForPrint: (bill: PurchaseInvoice | null) => void;
   handleDeletePurchase: (id: number, billNo: string) => void;
+  voucherNavigation?: VoucherNavigationRequest | null;
+  onVoucherNavigationHandled?: (eventId: number) => void;
 }
 
 export const BuyingTab: FC<BuyingTabProps> = ({
@@ -38,9 +40,35 @@ export const BuyingTab: FC<BuyingTabProps> = ({
   setShowPurchaseModal,
   setSelectedPurchaseForPrint,
   handleDeletePurchase,
+  voucherNavigation,
+  onVoucherNavigationHandled,
 }) => {
   const symbol = localStorage.getItem('active_company_symbol') || '₹';
   const [incomingMatRequests, setIncomingMatRequests] = useState<any[]>([]);
+
+  const openPurchaseForEdit = (row: PurchaseInvoice) => {
+    if (row.status === 'Approved' && user?.role !== 'ADMIN') return;
+    setEditingId(row.id || null);
+    setPurchaseForm({
+      bill_number: row.bill_number,
+      supplier_id: row.supplier ? row.supplier.toString() : '',
+      posting_date: row.posting_date,
+      due_date: (row as any).due_date || row.posting_date,
+      tax_rate: inferTaxRate(row.net_total, row.tax_amount),
+      status: row.status || 'Submitted',
+      lines: row.items?.length ? row.items.map(lineFromItem) : [newLine()],
+    });
+    setShowPurchaseModal(true);
+  };
+
+  useEffect(() => {
+    if (!voucherNavigation) return;
+    const target = voucherNavigation.voucherNo.replace(/^#/, '').trim().toLowerCase();
+    const purchase = purchases.find((item) => String(item.bill_number || '').replace(/^#/, '').trim().toLowerCase() === target);
+    if (!purchase) return;
+    openPurchaseForEdit(purchase);
+    onVoucherNavigationHandled?.(voucherNavigation.eventId);
+  }, [voucherNavigation, purchases, openPurchaseForEdit, onVoucherNavigationHandled]);
 
   const loadMatRequests = useCallback(() => {
     const compId = localStorage.getItem('active_company_id') || '';
@@ -280,19 +308,7 @@ export const BuyingTab: FC<BuyingTabProps> = ({
                 {row.status !== 'Approved' || user?.role === 'ADMIN' ? (
                   <>
                     <button
-                      onClick={() => {
-                        setEditingId(row.id || null);
-                        setPurchaseForm({
-                          bill_number: row.bill_number,
-                          supplier_id: row.supplier ? row.supplier.toString() : '',
-                          posting_date: row.posting_date,
-                          due_date: (row as any).due_date || row.posting_date,
-                          tax_rate: inferTaxRate(row.net_total, row.tax_amount),
-                          status: row.status || 'Submitted',
-                          lines: row.items?.length ? row.items.map(lineFromItem) : [newLine()]
-                        });
-                        setShowPurchaseModal(true);
-                      }}
+                      onClick={() => openPurchaseForEdit(row)}
                       style={{ display: 'flex', alignItems: 'center', gap: '4px', background: '#f1f5f9', border: '1px solid #cbd5e1', padding: '4px 8px', borderRadius: '4px', cursor: 'pointer', fontSize: '12px', color: '#0369a1' }}
                     >
                       <Edit2 size={12} /> Edit

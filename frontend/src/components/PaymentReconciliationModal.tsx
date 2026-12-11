@@ -77,7 +77,7 @@ export const PaymentReconciliationModal: FC<PaymentReconciliationModalProps> = (
       setPayments(data.payments || []);
       setAllocations([]);
     } catch (err) {
-      console.error(err);
+      void err;
       alert('Could not fetch invoices and payments for reconciliation');
     } finally {
       setLoading(false);

@@ -340,7 +340,7 @@ def approve_and_post_sales_invoice(invoice):
     if grand_total > 0:
         _safe_create(GLEntry, posting_date=p_date, voucher_type='Sales Invoice', voucher_no=invoice.invoice_number, account='Debtors', against='Sales Income, Output GST', party_type='Customer', party=party_name, debit=grand_total, credit=Decimal('0.00'), remarks=rem, company=comp, unit=getattr(invoice, 'unit', None))
     if net_total > 0:
-        inc_acc = 'Job Work Income' if is_job_work else 'Sales Income'
+        inc_acc = 'Job Work Income' if is_job_work else 'Sales Income (Taxable)'
         _safe_create(GLEntry, posting_date=p_date, voucher_type='Sales Invoice', voucher_no=invoice.invoice_number, account=inc_acc, against=party_name or 'Debtors', party_type='Customer', party=party_name, debit=Decimal('0.00'), credit=net_total, remarks=rem, company=comp, unit=getattr(invoice, 'unit', None))
     if tax_amount > 0:
         _safe_create(GLEntry, posting_date=p_date, voucher_type='Sales Invoice', voucher_no=invoice.invoice_number, account='Output GST', against=party_name or 'Debtors', party_type='Customer', party=party_name, debit=Decimal('0.00'), credit=tax_amount, remarks=rem, company=comp, unit=getattr(invoice, 'unit', None))
@@ -470,7 +470,7 @@ def sync_purchase_invoice(bill):
     rem = f'Purchase Bill #{bill.bill_number} - {party_name}'
 
     if net_total > 0:
-        _safe_create(GLEntry, posting_date=p_date, voucher_type='Purchase Invoice', voucher_no=bill.bill_number, account='Purchases', against=party_name or 'Creditors', party_type='Supplier', party=party_name, debit=net_total, credit=Decimal('0.00'), remarks=rem, company=comp, unit=getattr(bill, 'unit', None))
+        _safe_create(GLEntry, posting_date=p_date, voucher_type='Purchase Invoice', voucher_no=bill.bill_number, account='Purchases (Taxable)', against=party_name or 'Creditors', party_type='Supplier', party=party_name, debit=net_total, credit=Decimal('0.00'), remarks=rem, company=comp, unit=getattr(bill, 'unit', None))
     if tax_amount > 0:
         _safe_create(GLEntry, posting_date=p_date, voucher_type='Purchase Invoice', voucher_no=bill.bill_number, account='Input GST', against=party_name or 'Creditors', party_type='Supplier', party=party_name, debit=tax_amount, credit=Decimal('0.00'), remarks=rem, company=comp, unit=getattr(bill, 'unit', None))
     if grand_total > 0:
@@ -566,7 +566,7 @@ def post_return_note(note, kind):
     note.status = 'Approved'
     note.save(update_fields=['net_total', 'tax_amount', 'grand_total', 'status'])
 
-    income_acc = ('Job Work Income' if job_work else 'Sales Income') if kind == 'credit' else 'Purchases'
+    income_acc = ('Job Work Income' if job_work else 'Sales Income (Taxable)') if kind == 'credit' else 'Purchases (Taxable)'
     party = getattr(note, cfg['party'])
     common = dict(company=note.company, unit=unit, posting_date=note.posting_date, voucher_type=cfg['vtype'],
                   voucher_no=vno, party_type=cfg['party_type'], party=party, remarks=f"{cfg['vtype']} {vno} - {note.reason or ''}"[:250])

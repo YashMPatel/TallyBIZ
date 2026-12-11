@@ -3,7 +3,7 @@ import { Plus, Download, Search, Printer, Edit2, Trash2, Factory, CheckCircle2, 
 import { API_BASE, getErrorMessage } from '../../utils/erpHelpers';
 import { suggestHsnFromNameOrCategory } from '../../utils/hsnLookup';
 import { MonthlyAnalyticsChart } from '../MonthlyAnalyticsChart';
-import type { SalesInvoice, Customer } from '../../types/erp';
+import type { SalesInvoice, Customer, VoucherNavigationRequest } from '../../types/erp';
 import {
   getDueStatus,
   getNextInvoiceNumber,
@@ -30,6 +30,8 @@ interface SellingTabProps {
   setShowInvoiceModal: (show: boolean) => void;
   setSelectedInvoiceForPrint: (inv: SalesInvoice | null) => void;
   handleDeleteInvoice: (id: number, invNo: string) => void;
+  voucherNavigation?: VoucherNavigationRequest | null;
+  onVoucherNavigationHandled?: (eventId: number) => void;
 }
 
 const UOM_LIST = ['Nos', 'Ltr', 'Mtr', 'Kg', 'Box', 'Pcs', 'Ton', 'Roll', 'Sqft', 'Bottle'];
@@ -50,6 +52,8 @@ export const SellingTab: FC<SellingTabProps> = ({
   setShowInvoiceModal,
   setSelectedInvoiceForPrint,
   handleDeleteInvoice,
+  voucherNavigation,
+  onVoucherNavigationHandled,
 }) => {
   const symbol = dashboardSummary.currency_symbol || (localStorage.getItem('active_company_symbol') || '₹');
   const [showForwardMfgModal, setShowForwardMfgModal] = useState(false);
@@ -102,6 +106,51 @@ export const SellingTab: FC<SellingTabProps> = ({
   const [invoicingBatchId, setInvoicingBatchId] = useState<string | null>(null);
   const [salesRequests, setSalesRequests] = useState<any[]>([]);
   const [directInvoices, setDirectInvoices] = useState<SalesInvoice[]>([]);
+
+  const openInvoiceForEdit = (inv: SalesInvoice) => {
+    const curUnitId = localStorage.getItem('active_unit_id') || 'all';
+    const curUnit = (businessUnits || []).find((u: any) => String(u.id) === String(curUnitId));
+    const isHoOrAll = curUnitId === 'all' || String(curUnit?.unit_type || '').toUpperCase() === 'HO';
+    const roleUp = String(user?.role || '').toUpperCase().replace(/\s+/g, '_');
+    const isPrivUser = roleUp === 'ADMIN' || roleUp === 'MANAGER' || Boolean(user?.is_superuser || user?.is_staff);
+    if (inv.status === 'Approved' && (!isHoOrAll || !isPrivUser)) {
+      const lockMsg = `Invoice ${inv.invoice_number} is Approved & Locked. Please get approval from HO or Admin before editing.`;
+      setFwdErr(lockMsg);
+      alert(lockMsg);
+      return;
+    }
+    setEditingId(inv.id ?? null);
+    const invType = (inv as any).invoice_type || 'SALES';
+    const lines = inv.items && inv.items.length > 0
+      ? inv.items.map((it: any) => ({
+          ...lineFromItem(it),
+          hsn_code: it.hsn_code || (invType === 'JOB_WORK' ? '9988' : ''),
+        }))
+      : [newLine()];
+    const inferredTax = inferTaxRate(inv.net_total, inv.tax_amount);
+    setInvoiceForm({
+      invoice_type: invType,
+      party_challan_no: (inv as any).party_challan_no || '',
+      invoice_number: inv.invoice_number,
+      customer_id: String(inv.customer || ''),
+      posting_date: inv.posting_date,
+      due_date: inv.due_date || new Date(new Date(inv.posting_date).getTime() + 30 * 86400000).toISOString().split('T')[0],
+      tax_rate: inferredTax,
+      adjustment: String((inv as any).adjustment ?? '0'),
+      status: inv.status,
+      lines,
+    } as any);
+    setShowInvoiceModal(true);
+  };
+
+  useEffect(() => {
+    if (!voucherNavigation) return;
+    const target = voucherNavigation.voucherNo.replace(/^#/, '').trim().toLowerCase();
+    const invoice = invoices.find((item) => String(item.invoice_number || '').replace(/^#/, '').trim().toLowerCase() === target);
+    if (!invoice) return;
+    openInvoiceForEdit(invoice);
+    onVoucherNavigationHandled?.(voucherNavigation.eventId);
+  }, [voucherNavigation, invoices, openInvoiceForEdit, onVoucherNavigationHandled]);
 
   const loadInvoicesDirect = () => {
     const compId = localStorage.getItem('active_company_id') || '';
@@ -1009,42 +1058,7 @@ export const SellingTab: FC<SellingTabProps> = ({
                           <Printer size={13} /> Print
                         </button>
                         <button
-                          onClick={() => {
-                            const curUnitId = localStorage.getItem('active_unit_id') || 'all';
-                            const curUnit = (businessUnits || []).find((u: any) => String(u.id) === String(curUnitId));
-                            const isHoOrAll = curUnitId === 'all' || String(curUnit?.unit_type || '').toUpperCase() === 'HO';
-                            const roleUp = String(user?.role || '').toUpperCase().replace(/\s+/g, '_');
-                            const isPrivUser = roleUp === 'ADMIN' || roleUp === 'MANAGER' || Boolean(user?.is_superuser || user?.is_staff);
-                            const isApprovedLocked = inv.status === 'Approved' && (!isHoOrAll || !isPrivUser);
-                            if (isApprovedLocked) {
-                              const lockMsg = `Invoice ${inv.invoice_number} is Approved & Locked. Please get approval from HO or Admin before editing.`;
-                              setFwdErr(lockMsg);
-                              alert(lockMsg);
-                              return;
-                            }
-                            setEditingId(inv.id ?? null);
-                            const invType = (inv as any).invoice_type || 'SALES';
-                            const lines = inv.items && inv.items.length > 0
-                              ? inv.items.map((it: any) => ({
-                                  ...lineFromItem(it),
-                                  hsn_code: it.hsn_code || (invType === 'JOB_WORK' ? '9988' : ''),
-                                }))
-                              : [newLine()];
-                            const inferredTax = inferTaxRate(inv.net_total, inv.tax_amount);
-                            setInvoiceForm({
-                              invoice_type: invType,
-                              party_challan_no: (inv as any).party_challan_no || '',
-                              invoice_number: inv.invoice_number,
-                              customer_id: String(inv.customer || ''),
-                              posting_date: inv.posting_date,
-                              due_date: inv.due_date || new Date(new Date(inv.posting_date).getTime() + 30 * 86400000).toISOString().split('T')[0],
-                              tax_rate: inferredTax,
-                              adjustment: String((inv as any).adjustment ?? '0'),
-                              status: inv.status,
-                              lines,
-                            } as any);
-                            setShowInvoiceModal(true);
-                          }}
+                          onClick={() => openInvoiceForEdit(inv)}
                           style={{ padding: '4px 8px', borderRadius: '4px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px' }}
                         >
                           <Edit2 size={13} /> Edit

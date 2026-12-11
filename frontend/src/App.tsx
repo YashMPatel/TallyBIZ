@@ -20,7 +20,7 @@ import { GSTTab } from './components/tabs/GSTTab';
 import { ReportsTab } from './components/tabs/ReportsTab';
 import { JournalEntryModal } from './components/JournalEntryModal';
 import { PaymentReconciliationModal } from './components/PaymentReconciliationModal';
-import type { Customer, Supplier, Item, GLEntryRow, SalesInvoice, PurchaseInvoice, PaymentEntry, StockLedgerRow, FinancialStatements, JournalEntryPayload } from './types/erp';
+import type { Customer, Supplier, Item, GLEntryRow, SalesInvoice, PurchaseInvoice, PaymentEntry, StockLedgerRow, FinancialStatements, JournalEntryPayload, VoucherNavigationRequest } from './types/erp';
 import { X, RefreshCw, Bell, CheckCircle } from 'lucide-react';
 import { API_BASE, GST_SLABS, getErrorMessage, newLine, getNextItemCode } from './utils/erpHelpers';
 import { loadMasterCache, saveMasterCache } from './db/tallybizDb';
@@ -46,6 +46,8 @@ function MainERPApp() {
   const { isAuthenticated, user, logout } = useAuth();
 
   const [activeTab, setActiveTab] = useState<'menu' | 'selling' | 'buying' | 'customers' | 'suppliers' | 'payments' | 'stock' | 'stock-ledger' | 'production' | 'accounts' | 'ReturnsTab' | 'reports' | 'gst' | 'approvals'| 'users_management' | 'petty_cash' | 'bank_accounts' | 'capital_loans'>('menu');
+  const [voucherNavigation, setVoucherNavigation] = useState<VoucherNavigationRequest | null>(null);
+  const voucherNavigationSequence = useRef(0);
   const [searchQuery, setSearchQuery] = useState('');
 
   const [activeCompany, setActiveCompany] = useState<any>(() => {
@@ -320,7 +322,7 @@ function MainERPApp() {
           }
         }
       } catch (err) {
-        console.error('Failed to load companies:', err);
+        void err;
       }
     };
 
@@ -600,6 +602,38 @@ function MainERPApp() {
     setEditingId(null);
   };
 
+  const onNavigateToVoucher = (voucherNo: string, voucherType: string, row: GLEntryRow) => {
+    const number = String(voucherNo || '').replace(/^#/, '').trim();
+    const type = String(voucherType || row.voucher_type || '').toLowerCase();
+    let destination: typeof activeTab = 'accounts';
+    if (/^REQ-/i.test(number)) {
+      destination = 'petty_cash';
+    } else if (type.includes('credit note') || type.includes('sales return') || /^CN-/i.test(number)) {
+      destination = 'ReturnsTab';
+    } else if (type.includes('debit note') || type.includes('purchase return') || /^DN-/i.test(number)) {
+      destination = 'ReturnsTab';
+    } else if (/^INV-/i.test(number) || type.includes('sales invoice')) {
+      destination = 'selling';
+    } else if (/^PUR-/i.test(number) || type.includes('purchase')) {
+      destination = 'buying';
+    } else if (/^(PAY|REC)-/i.test(number) || type.includes('payment') || type.includes('receipt')) {
+      destination = 'payments';
+    }
+
+    closeAllModals();
+    setActiveTab(destination);
+    setVoucherNavigation({
+      eventId: ++voucherNavigationSequence.current,
+      voucherNo: number,
+      voucherType,
+      row,
+    });
+  };
+
+  const onVoucherNavigationHandled = useCallback((eventId: number) => {
+    setVoucherNavigation((current) => current?.eventId === eventId ? null : current);
+  }, []);
+
   const { showQuitModal, setShowQuitModal, handleStepBack } = useTallyNavigation({
     isModalOpen: isAnyModalOpen,
     closeActiveModal: closeAllModals,
@@ -743,7 +777,7 @@ function MainERPApp() {
       }
     } catch (err) {
       if (seq !== requestSeq.current) return;
-      console.error("API error:", err);
+      void err;
       if (hasLocalCache) {
         setLoadError(`Offline Mode — Showing cached data${cachedSyncTime ? ` (Last synced: ${cachedSyncTime})` : ''}.`);
       } else {
@@ -1928,6 +1962,8 @@ function MainERPApp() {
               setShowInvoiceModal={setShowInvoiceModal}
               setSelectedInvoiceForPrint={setSelectedInvoiceForPrint}
               handleDeleteInvoice={handleDeleteInvoice}
+              voucherNavigation={voucherNavigation}
+              onVoucherNavigationHandled={onVoucherNavigationHandled}
             />
           )}
 
@@ -1944,6 +1980,8 @@ function MainERPApp() {
               setShowPurchaseModal={setShowPurchaseModal}
               setSelectedPurchaseForPrint={setSelectedPurchaseForPrint}
               handleDeletePurchase={handleDeletePurchase}
+              voucherNavigation={voucherNavigation}
+              onVoucherNavigationHandled={onVoucherNavigationHandled}
             />
           )}
 
@@ -1976,6 +2014,8 @@ function MainERPApp() {
               handleDeletePayment={handleDeletePayment}
               onOpenReconciliation={() => setShowReconciliationModal(true)}
               setEditingId={setEditingId}
+              voucherNavigation={voucherNavigation}
+              onVoucherNavigationHandled={onVoucherNavigationHandled}
             />
           )}
 
@@ -2010,6 +2050,7 @@ function MainERPApp() {
 
           {activeTab === 'accounts' && (
             <AccountsTab
+              activeCompanyId={activeCompany?.id}
               glEntries={glEntries}
               allPartyNames={allPartyNames}
               customers={customers}
@@ -2032,6 +2073,7 @@ function MainERPApp() {
               closingBalance={closingBalance}
               setShowLedgerPrintModal={setShowLedgerPrintModal}
               onNewJournalEntry={() => setShowJournalModal(true)}
+              onNavigateToVoucher={onNavigateToVoucher}
             />
           )}
 
@@ -2053,6 +2095,8 @@ function MainERPApp() {
           {activeTab === 'ReturnsTab' && (
             <ReturnsTab
               glEntries={glEntries}
+              voucherNavigation={voucherNavigation}
+              onVoucherNavigationHandled={onVoucherNavigationHandled}
               onOpenGeneralLedger={(partyOrAcc: string, fDate?: string, tDate?: string) => {
                 if (partyOrAcc && partyOrAcc !== 'all') {
                   if (allPartyNames.includes(partyOrAcc)) {
@@ -2086,6 +2130,8 @@ function MainERPApp() {
               activeUnitId={activeUnitId}
               user={user}
               bankAccounts={bankAccountsList}
+              voucherNavigation={voucherNavigation}
+              onVoucherNavigationHandled={onVoucherNavigationHandled}
                 onRefreshGlobal={() => {
                   void fetchLiveNotifications();
                   if (activeCompany?.id) void loadData(activeCompany.id);

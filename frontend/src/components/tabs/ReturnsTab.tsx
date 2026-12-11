@@ -5,6 +5,7 @@ import { API_BASE } from '../../utils/erpHelpers';
 import { DataTable } from '../DataTable';
 import { ReturnNotePrintModal } from '../ReturnNotePrintModal';
 import { useAuth } from '../../context/AuthContext';
+import type { VoucherNavigationRequest } from '../../types/erp';
 
 type ReturnType = 'Credit' | 'Debit';
 type NoteType = ReturnType;
@@ -183,9 +184,16 @@ const PERSONAL_ACCOUNT_RE = /^(Debtors|Creditors|Partner Capital|Loan Payable|In
 interface ReturnsTabProps {
   glEntries?: any[];
   onOpenGeneralLedger?: (partyOrAcc: string, fromDate?: string, toDate?: string) => void;
+  voucherNavigation?: VoucherNavigationRequest | null;
+  onVoucherNavigationHandled?: (eventId: number) => void;
 }
 
-export default function ReturnsTab({ glEntries = [], onOpenGeneralLedger }: ReturnsTabProps) {
+export default function ReturnsTab({
+  glEntries = [],
+  onOpenGeneralLedger,
+  voucherNavigation,
+  onVoucherNavigationHandled,
+}: ReturnsTabProps) {
   const { user } = useAuth();
   const isSalesUser = String(user?.role || '').trim().toUpperCase().replace(/\s+/g, '_') === 'SALES_USER';
 
@@ -313,6 +321,27 @@ export default function ReturnsTab({ glEntries = [], onOpenGeneralLedger }: Retu
     setSubmitError('');
     setIsFormOpen(true);
   };
+
+  useEffect(() => {
+    if (!voucherNavigation) return;
+    const normalizeNumber = (value: string) =>
+      value
+        .replace(/^(credit|debit)\s+note\s*/i, '')
+        .replace(/^(CN|DN)-/i, '')
+        .replace(/^#/, '')
+        .trim()
+        .toLowerCase();
+    const target = normalizeNumber(voucherNavigation.voucherNo);
+    const typeText = `${voucherNavigation.voucherType} ${voucherNavigation.row.voucher_type}`.toLowerCase();
+    const preferDebit = typeText.includes('debit') || /^DN-/i.test(voucherNavigation.voucherNo);
+    const type: NoteType = preferDebit ? 'Debit' : 'Credit';
+    const notes = type === 'Credit' ? creditNotes : debitNotes;
+    const numberField = type === 'Credit' ? 'credit_note_number' : 'debit_note_number';
+    const note = notes.find((item) => normalizeNumber(item[numberField] || '') === target);
+    if (!note) return;
+    handleEditNote(note, type);
+    onVoucherNavigationHandled?.(voucherNavigation.eventId);
+  }, [voucherNavigation, creditNotes, debitNotes, handleEditNote, onVoucherNavigationHandled]);
 
   const handleDeleteNote = async (note: NoteRecord, type: NoteType) => {
     const number = type === 'Credit' ? note.credit_note_number : note.debit_note_number;

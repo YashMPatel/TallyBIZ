@@ -158,7 +158,7 @@ export const UserManagementTab: React.FC = () => {
         setSelectedCrossProfileId((ccData.eligible || [])[0]?.profile_id ? String((ccData.eligible || [])[0].profile_id) : '');
       }
     } catch (err) {
-      console.error('Failed to fetch pending users:', err);
+      void err;
     } finally {
       setLoading(false);
     }
@@ -182,7 +182,7 @@ export const UserManagementTab: React.FC = () => {
         });
       }
     } catch (err) {
-      console.error('Failed to fetch companies/limits:', err);
+      void err;
     }
   };
 
@@ -336,7 +336,7 @@ export const UserManagementTab: React.FC = () => {
         alert('Failed to approve user.');
       }
     } catch (err) {
-      console.error('Approve error:', err);
+      void err;
     }
   };
 
@@ -354,7 +354,7 @@ export const UserManagementTab: React.FC = () => {
         fetchPendingUsers();
       }
     } catch (err) {
-      console.error('Reject error:', err);
+      void err;
     }
   };
 

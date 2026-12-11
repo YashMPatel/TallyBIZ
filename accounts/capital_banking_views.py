@@ -26,8 +26,15 @@ class BankAccountListCreateAPIView(APIView):
             accounts = accounts.filter(unit=u)
         rows = []
         for acc in accounts:
-            dr = GLEntry.objects.filter(company=comp, is_cancelled=False, account=acc.ledger_name).aggregate(s=Sum('debit'))['s'] or Decimal('0.00')
-            cr = GLEntry.objects.filter(company=comp, is_cancelled=False, account=acc.ledger_name).aggregate(s=Sum('credit'))['s'] or Decimal('0.00')
+            ledger_entries = GLEntry.objects.filter(
+                company=comp,
+                is_cancelled=False,
+                account=acc.ledger_name,
+            )
+            if acc.unit_id:
+                ledger_entries = ledger_entries.filter(unit=acc.unit)
+            dr = ledger_entries.aggregate(s=Sum('debit'))['s'] or Decimal('0.00')
+            cr = ledger_entries.aggregate(s=Sum('credit'))['s'] or Decimal('0.00')
             curr_bal = dr - cr
             rows.append({
                 'id': acc.id,

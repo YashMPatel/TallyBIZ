@@ -160,7 +160,7 @@ def sync_purchase_to_inventory_and_gl(invoice, items_data, comp):
         company=comp,
         unit=getattr(invoice, 'unit', None),
         posting_date=invoice.posting_date,
-        account='Purchases',
+        account='Purchases (Taxable)',
         party_type='Supplier',
         party=invoice.supplier_name,
         voucher_type='Purchase Invoice',
@@ -173,6 +173,7 @@ def sync_purchase_to_inventory_and_gl(invoice, items_data, comp):
     if invoice.tax_amount > Decimal('0.00'):
         GLEntry.objects.create(
             company=comp,
+            unit=getattr(invoice, 'unit', None),
             posting_date=invoice.posting_date,
             account='Input GST',
             party_type='Supplier',
@@ -186,6 +187,7 @@ def sync_purchase_to_inventory_and_gl(invoice, items_data, comp):
         )
     GLEntry.objects.create(
         company=comp,
+        unit=getattr(invoice, 'unit', None),
         posting_date=invoice.posting_date,
         account='Creditors',
         party_type='Supplier',

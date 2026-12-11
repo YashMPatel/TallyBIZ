@@ -17,8 +17,10 @@ import {
 } from 'lucide-react';
 import type { Customer, GLEntryRow, PaymentEntry, PurchaseInvoice, SalesInvoice, Supplier } from '../../types/erp';
 import { exportToCSV } from '../../utils/erpHelpers';
+import { buildSalaryRequestLedgerRows, exactAccountMatch, formatSalaryGlParticulars, getStaffLedgerBalance, isEmployeeLedgerRow } from '../../utils/glHelpers';
 
 interface AccountsTabProps {
+  activeCompanyId?: number;
   glEntries: GLEntryRow[];
   allPartyNames: string[];
   customers?: Customer[];
@@ -41,6 +43,7 @@ interface AccountsTabProps {
   closingBalance: number;
   setShowLedgerPrintModal: (show: boolean) => void;
   onNewJournalEntry: () => void;
+  onNavigateToVoucher: (voucherNo: string, voucherType: string, row: GLEntryRow) => void;
 }
 
 type FolderKey = 'ALL' | 'DEBTORS' | 'CREDITORS' | 'MISC' | 'STAFF' | 'EXPENSES' | 'BANK_CAPITAL';
@@ -59,6 +62,7 @@ interface LedgerRowItem {
 }
 
 export const AccountsTab: FC<AccountsTabProps> = ({
+  activeCompanyId,
   glEntries,
   allPartyNames,
   customers = [],
@@ -81,6 +85,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   closingBalance,
   setShowLedgerPrintModal,
   onNewJournalEntry,
+  onNavigateToVoucher,
 }) => {
   const symbol = localStorage.getItem('active_company_symbol') || '₹';
   const [viewStep, setViewStep] = useState<'FOLDERS' | 'LIST' | 'STATEMENT'>(() =>
@@ -97,6 +102,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   );
   const [workerMasterNames, setWorkerMasterNames] = useState<string[]>([]);
   const [staffPayrollMap, setStaffPayrollMap] = useState<Record<string, { net: number; count: number; info: string }>>({});
+  const [staffGlRows, setStaffGlRows] = useState<GLEntryRow[]>([]);
 
   // Preserve full consolidated GL snapshot whenever unfiltered glEntries load so Back never loses other ledgers
   useEffect(() => {
@@ -105,21 +111,36 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     }
   }, [glEntries, glPartyFilter, glAccountFilter]);
 
-  // Fetch all registered Workers / Staff master names so STAFF & WORKERS shows complete roster
+  // Load worker masters and salary requests for the active company.
   useEffect(() => {
     const token = localStorage.getItem('access_token');
-    const compId = localStorage.getItem('active_company_id') || '';
-    if (!token) return;
+    const compId = String(activeCompanyId || localStorage.getItem('active_company_id') || '');
+    if (!token || !compId) {
+      setWorkerMasterNames([]);
+      setStaffPayrollMap({});
+      setStaffGlRows([]);
+      return;
+    }
+    setWorkerMasterNames([]);
+    setStaffPayrollMap({});
+    setStaffGlRows([]);
+    let cancelled = false;
     const hdrs: Record<string, string> = { Authorization: `Bearer ${token}` };
-    const q = compId ? `?company_id=${compId}` : '';
+    hdrs['X-Company-Id'] = compId;
+    const q = `?company_id=${encodeURIComponent(compId)}`;
     const base = (import.meta as any).env?.VITE_API_URL || 'http://127.0.0.1:8000/api';
     Promise.allSettled([
       fetch(`${base}/production/workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
       fetch(`${base}/accounts/workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
       fetch(`${base}/accounts/employees/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
+      fetch(`${base}/accounts/requests/${q}`, { headers: hdrs }).then((r) => {
+        if (!r.ok) throw new Error(`Salary request list failed with HTTP ${r.status}.`);
+        return r.json();
+      }),
     ]).then((results) => {
+      if (cancelled) return;
       const names = new Set<string>();
-      for (const res of results) {
+      for (const res of results.slice(0, 3)) {
         if (res.status !== 'fulfilled') continue;
         const arr = Array.isArray(res.value) ? res.value : Array.isArray(res.value?.results) ? res.value.results : [];
         for (const w of arr) {
@@ -127,47 +148,43 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           if (n) names.add(n);
         }
       }
-      if (names.size > 0) setWorkerMasterNames(Array.from(names));
-    });
+      setWorkerMasterNames(Array.from(names));
 
-    // Also fetch Petty Cash / Salary Sheet requests to populate all workers (e.g. Sudhanshu Dev, Naishadh Vanand, Suresh Vanakar)
-    Promise.allSettled([
-      fetch(`${base}/accounts/petty-cash-requests/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
-      fetch(`${base}/accounts/fund-requests/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
-      fetch(`${base}/accounts/petty-cash/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
-    ]).then((results) => {
-      const pMap: Record<string, { net: number; count: number; info: string }> = {};
-      const addStaff = (rawName: any, amtVal: any, modeInfo: string) => {
-        const clean = String(rawName || '').trim();
-        if (!clean || clean === '-' || clean.toLowerCase().includes('division') || clean.toLowerCase().includes('head office')) return;
-        const key = clean.toLowerCase();
-        if (!pMap[key]) pMap[key] = { net: 0, count: 0, info: modeInfo || 'Employee Payroll & Advances' };
-        pMap[key].net += Number(amtVal || 0);
-        pMap[key].count += 1;
-        if (modeInfo) pMap[key].info = modeInfo;
-      };
-      for (const res of results) {
-        if (res.status !== 'fulfilled') continue;
-        const arr = Array.isArray(res.value) ? res.value : Array.isArray(res.value?.results) ? res.value.results : [];
-        for (const req of arr) {
-          const lineItems = req.items || req.slips || req.entries || req.workers || [];
-          if (Array.isArray(lineItems) && lineItems.length > 0) {
-            for (const it of lineItems) {
-              const wName = it.worker_name || it.employee_name || it.payee_name || it.name;
-              const netAmt = it.net_salary ?? it.net_amount ?? it.amount ?? 0;
-              const modeStr = [it.payment_mode || it.mode, it.account_no || it.upi_id].filter(Boolean).join(' • ');
-              addStaff(wName, netAmt, modeStr || 'Salary Sheet Payout');
-            }
-          } else if (req.payee_name || req.worker_name || req.employee_name) {
-            addStaff(req.payee_name || req.worker_name || req.employee_name, req.amount || req.net_amount, req.head || req.category || 'Petty Cash / Advance');
-          }
-        }
+      const requestResult = results[3];
+      const requests = requestResult?.status === 'fulfilled'
+        ? Array.isArray(requestResult.value)
+          ? requestResult.value
+          : Array.isArray(requestResult.value?.results)
+            ? requestResult.value.results
+            : []
+        : [];
+      const salaryRows = buildSalaryRequestLedgerRows(requests);
+      const payrollMap: Record<string, { net: number; count: number; info: string }> = {};
+      for (const row of salaryRows) {
+        const key = String(row.party || '').trim().toLowerCase();
+        if (!key) continue;
+        const current = payrollMap[key] || { net: 0, count: 0, info: 'Employee Payroll & Advances' };
+        current.net -= Number(row.credit || 0);
+        current.count += 1;
+        payrollMap[key] = current;
       }
-      if (Object.keys(pMap).length > 0) setStaffPayrollMap(pMap);
+      setStaffPayrollMap(payrollMap);
+      setStaffGlRows(salaryRows);
     });
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCompanyId]);
 
   const directoryGl = allGlCache.length > 0 ? allGlCache : glEntries;
+  const directoryEntries = useMemo(() => {
+    const fallbackRows = staffGlRows.filter((fallback) => !directoryGl.some((entry) =>
+      entry.voucher_no === fallback.voucher_no &&
+      String(entry.party || '').trim().toLowerCase() === String(fallback.party || '').trim().toLowerCase() &&
+      String(entry.account || '').trim().toLowerCase() === 'salaries payable',
+    ));
+    return [...directoryGl, ...fallbackRows];
+  }, [directoryGl, staffGlRows]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -203,22 +220,10 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     Math.abs(num).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   const formatGlRemarksAndUnit = (row: GLEntryRow) => {
-    let rem = String(row.remarks || row.account || '');
-    const explicitUnit = String((row as any).division_name || (row as any).business_unit_name || (row as any).unit_name || '').trim();
-    let unitLabel = explicitUnit;
-
-    const reqMatch = rem.match(/REQ-\d+/i) || String(row.voucher_no || '').match(/REQ-\d+/i);
-    if (reqMatch) {
-      const reqCode = reqMatch[0].toUpperCase();
-      const matchedPays = payments.filter((p: any) =>
-        `${p.voucher_no || ''} ${p.remarks || ''} ${p.reference_no || ''}`.toUpperCase().includes(reqCode)
-      );
-      if (!unitLabel && matchedPays.length > 0) {
-        unitLabel = String((matchedPays[0] as any).division_name || (matchedPays[0] as any).unit_name || (matchedPays[0] as any).business_unit_name || '').trim();
-      }
-
-    }
-
+    const rem = String(row.remarks || row.account || '');
+    const unitLabel = String(
+      (row as any).division_name || (row as any).business_unit_name || (row as any).unit_name || ''
+    ).trim();
     return { cleanRemarks: rem, unitLabel };
   };
 
@@ -253,7 +258,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (!name) continue;
       const lower = name.toLowerCase();
       seen.add(`P:${lower}`);
-      const partyRows = directoryGl.filter((g) => (g.party || '').trim().toLowerCase() === lower);
+      const partyRows = directoryEntries.filter((g) => (g.party || '').trim().toLowerCase() === lower);
       const debtorRows = partyRows.filter((g) => (g.account || '').toLowerCase() === 'debtors');
       const glNet = debtorRows.reduce((s, r) => s + Number(r.debit || 0) - Number(r.credit || 0), 0);
       const custObjBal = Number((c as any).outstanding_balance ?? (c as any).balance ?? 0);
@@ -286,7 +291,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (!name) continue;
       const lower = name.toLowerCase();
       seen.add(`P:${lower}`);
-      const partyRows = directoryGl.filter((g) => (g.party || '').trim().toLowerCase() === lower);
+      const partyRows = directoryEntries.filter((g) => (g.party || '').trim().toLowerCase() === lower);
       const creditorRows = partyRows.filter((g) => (g.account || '').toLowerCase() === 'creditors');
       const glNet = creditorRows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
       const suppObjBal = Number((s as any).outstanding_balance ?? (s as any).balance ?? 0);
@@ -345,7 +350,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       ...workerMasterNames,
       ...Object.keys(staffPayrollMap),
       ...Array.from(payMiscNames),
-      ...directoryGl.map((g) => g.party).filter((p): p is string => Boolean(p && p.trim() && p !== '-')),
+      ...directoryEntries.map((g) => g.party).filter((p): p is string => Boolean(p && p.trim() && p !== '-')),
     ]));
 
     for (const rawName of extraParties) {
@@ -354,12 +359,34 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (seen.has(`P:${lower}`)) continue;
       seen.add(`P:${lower}`);
 
-      const rows = directoryGl.filter((g) => (g.party || '').trim().toLowerCase() === lower);
+      const rows = directoryEntries.filter((g) => (g.party || '').trim().toLowerCase() === lower);
       const hint = rows.map((r) => `${r.party_type || ''} ${r.account || ''} ${r.voucher_type || ''} ${r.remarks || ''}`).join(' ').toLowerCase();
-      const glNet = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
+      const glNet = rows.reduce((sum, row) => sum + Number(row.debit || 0) - Number(row.credit || 0), 0);
+      const staffNet = getStaffLedgerBalance(rows);
       const payStat = payNetMap.get(lower) || staffPayrollMap[lower];
-      const net = rows.length > 0 ? glNet : (payStat?.net || 0);
       const txCount = rows.length > 0 ? rows.length : (payStat?.count || 0);
+      const isDivisionParty =
+        rows.some((row) => String(row.party_type || '').toLowerCase().includes('division')) ||
+        lower === 'head office' ||
+        lower === 'ho' ||
+        lower.includes('division') ||
+        lower.includes('branch') ||
+        lower.includes('unit');
+      const isWorker =
+        !isDivisionParty && (
+          payWorkerNames.has(name) ||
+          workerMasterNames.some((worker) => worker.toLowerCase() === lower) ||
+          Boolean(staffPayrollMap[lower]) ||
+          rows.some(isEmployeeLedgerRow) ||
+          hint.includes('salary') ||
+          hint.includes('wages') ||
+          hint.includes('worker') ||
+          hint.includes('staff') ||
+          hint.includes('employee')
+        );
+      const net = rows.length > 0
+        ? isWorker ? staffNet : glNet
+        : (payStat?.net || 0);
 
       const isBankOrOffice =
         lower.includes('partner') || hint.includes('partner') ||
@@ -369,7 +396,20 @@ export const AccountsTab: FC<AccountsTabProps> = ({
         lower.includes('division') || lower.includes('unit') ||
         lower.includes('cash') || lower.includes('capital') || lower.includes('loan');
 
-      if (isBankOrOffice) {
+      if (isWorker) {
+        items.push({
+          key: `STAFF:${name}`,
+          name,
+          underGroup: 'Staff & Workers',
+          folder: 'STAFF',
+          badgeColor: '#0f766e',
+          badgeBg: '#ccfbf1',
+          filterType: 'PARTY',
+          gstAndInfo: staffPayrollMap[lower]?.info || 'Employee Payroll & Advances',
+          netBalance: net,
+          txCount,
+        });
+      } else if (isBankOrOffice) {
         const isBank = lower.includes('bank') || lower.includes('hdfc') || lower.includes('icici') || lower.includes('kotak') || lower.includes('sbi') || lower.includes('axis');
         const isBranch = lower.includes('head office') || lower === 'ho' || lower.includes('branch') || lower.includes('division') || lower.includes('unit');
         items.push({
@@ -381,22 +421,6 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           badgeBg: '#ede9fe',
           filterType: 'PARTY',
           gstAndInfo: isBank ? 'Bank Book & Transfers' : isBranch ? 'Head Office / Inter-Division Transfers' : 'Partner Capital & Drawings',
-          netBalance: net,
-          txCount,
-        });
-      } else if (
-        payWorkerNames.has(name) || workerMasterNames.some((w) => w.toLowerCase() === lower) || Boolean(staffPayrollMap[lower]) ||
-        hint.includes('salary') || hint.includes('wages') || hint.includes('worker') || hint.includes('staff') || hint.includes('employee')
-      ) {
-        items.push({
-          key: `STAFF:${name}`,
-          name,
-          underGroup: 'Staff & Workers',
-          folder: 'STAFF',
-          badgeColor: '#0f766e',
-          badgeBg: '#ccfbf1',
-          filterType: 'PARTY',
-          gstAndInfo: staffPayrollMap[lower]?.info || 'Employee Payroll & Advances',
           netBalance: net,
           txCount,
         });
@@ -428,7 +452,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       'Cash Account',
       'Bank Account',
       ...bankAccounts.map((b: any) => b.account_name ? `Bank - ${b.account_name}` : '').filter(Boolean),
-      ...directoryGl.map((g) => g.account).filter(Boolean),
+      ...directoryEntries.map((g) => g.account).filter(Boolean),
     ]));
 
     for (const acc of allAccounts) {
@@ -436,7 +460,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (seen.has(`A:${lower}`) || lower === 'debtors' || lower === 'creditors') continue;
       seen.add(`A:${lower}`);
 
-      const rows = directoryGl.filter((g) => (g.account || '').trim().toLowerCase() === lower);
+      const rows = directoryEntries.filter((g) => (g.account || '').trim().toLowerCase() === lower);
       const net = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
 
       const isBankOrCap = lower.includes('bank') || lower.includes('cash') || lower.includes('capital') || lower.includes('loan') || lower.includes('asset');
@@ -465,7 +489,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     }
 
     return items;
-  }, [customers, suppliers, partyOutstanding, allPartyNames, directoryGl, bankAccounts, payments, workerMasterNames, staffPayrollMap]);
+  }, [customers, suppliers, partyOutstanding, allPartyNames, directoryEntries, bankAccounts, payments, workerMasterNames, staffPayrollMap]);
 
   const folderCards = useMemo(() => {
     const calcStats = (fn: (i: LedgerRowItem) => boolean) => {
@@ -551,11 +575,18 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     });
   }, [masterLedgers, selectedFolder, directorySearch]);
 
-  const filteredRawEntries = useMemo(() => glEntries.filter((g) => {
+  const combinedGlEntries = useMemo(() => [...glEntries, ...staffGlRows], [glEntries, staffGlRows]);
+  const filteredRawEntries = useMemo(() => combinedGlEntries.filter((g) => {
+    if (glAccountFilter && glAccountFilter !== 'all') {
+      if (!exactAccountMatch(g.account || '', glAccountFilter)) return false;
+    }
+    if (glPartyFilter && glPartyFilter !== 'all') {
+      if ((g.party || '').trim().toLowerCase() !== glPartyFilter.trim().toLowerCase()) return false;
+    }
     const q = glSearchText.trim().toLowerCase();
     if (!q) return true;
     return `${g.posting_date} ${g.voucher_type} ${g.voucher_no} ${g.account} ${g.party || ''} ${g.remarks || ''}`.toLowerCase().includes(q);
-  }), [glEntries, glSearchText]);
+  }), [combinedGlEntries, glAccountFilter, glPartyFilter, glSearchText]);
 
   const chronoEntries = useMemo(() => [...filteredRawEntries].sort(
     (a, b) => String(a.posting_date || '').localeCompare(String(b.posting_date || '')) || (Number(a.id || 0) - Number(b.id || 0))
@@ -1075,7 +1106,19 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                         <tr key={`${r.id || idx}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
                           <td style={{ padding: '9px 10px', color: '#94a3b8' }}>•</td>
                           <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>{r.posting_date}</td>
-                          <td style={{ padding: '9px 10px', fontWeight: '600' }}>{r.voucher_type} #{r.voucher_no}</td>
+                          <td style={{ padding: '9px 10px' }}>
+                            <button
+                              type="button"
+                              title="Click to open & edit voucher"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                onNavigateToVoucher(String(r.voucher_no || ''), String(r.voucher_type || ''), r);
+                              }}
+                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '3px 8px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}
+                            >
+                              {r.voucher_type} #{String(r.voucher_no || '').replace(/^#/, '')}
+                            </button>
+                          </td>
                           <td style={{ padding: '9px 10px' }}>{(() => { const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit(r); return (<><div>{r.remarks ? `${r.account} — ${cleanRemarks}` : r.account}</div>{unitLabel && <span style={{ display: 'inline-block', marginTop: '3px', background: '#e0f2fe', color: '#0369a1', fontSize: '10.5px', fontWeight: '700', padding: '1px 7px', borderRadius: '999px' }}>Unit: {unitLabel}</span>}</>); })()}</td>
                           <td style={{ padding: '9px 10px' }}>{r.party || '-'}</td>
                           <td style={{ padding: '9px 10px', textAlign: 'right', color: '#15803d', fontWeight: '700' }}>
@@ -1205,7 +1248,14 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                     grp.taxAmt = taxVal;
                     grp.netAmt = netVal;
 
-                    if (partyLine && grp.rows.length > 1) {
+                    const salaryPayableLine = grp.rows.find(
+                      (x) => String(x.account || '').trim().toLowerCase() === 'salaries payable'
+                    );
+                    if (salaryPayableLine) {
+                      grp.primaryDr = Number(salaryPayableLine.debit || 0);
+                      grp.primaryCr = Number(salaryPayableLine.credit || 0);
+                      grp.summaryText = `${salaryPayableLine.account} — ${formatSalaryGlParticulars(salaryPayableLine)}`;
+                    } else if (partyLine && grp.rows.length > 1) {
                       grp.primaryDr = Number(partyLine.debit || 0);
                       grp.primaryCr = Number(partyLine.credit || 0);
                       grp.summaryText = partyLine.remarks || `${grp.voucher_type} #${grp.voucher_no}`;
@@ -1252,7 +1302,8 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                   return groups.map((grp) => {
                     const isOpen = Boolean(expandedVouchers[grp.vKey]);
                     const hasMultiple = grp.rows.length > 1;
-                    const hasTaxSplit = grp.taxAmt > 0 && grp.netAmt > 0;
+                    const isPartyGrossRow = grp.rows.some((x) => ['debtors', 'creditors'].includes((x.account || '').trim().toLowerCase()));
+                    const hasTaxSplit = isPartyGrossRow && grp.taxAmt > 0 && grp.netAmt > 0;
                     return (
                       <>
                         <tr
@@ -1268,11 +1319,21 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                             {hasMultiple ? (isOpen ? '▼' : '▶') : '•'}
                           </td>
                           <td style={{ padding: '10px 10px', whiteSpace: 'nowrap', fontWeight: '600' }}>{grp.posting_date}</td>
-                          <td style={{ padding: '10px 10px', fontWeight: '700', color: '#0f172a' }}>
-                            {grp.voucher_type} #{grp.voucher_no}
+                          <td style={{ padding: '10px 10px' }}>
+                            <button
+                              type="button"
+                              title="Click to open & edit voucher"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                onNavigateToVoucher(String(grp.voucher_no || ''), String(grp.voucher_type || ''), grp.rows[0]);
+                              }}
+                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '3px 8px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}
+                            >
+                              {grp.voucher_type} #{String(grp.voucher_no || '').replace(/^#/, '')}
+                            </button>
                           </td>
                           <td style={{ padding: '10px 10px', color: '#334155' }}>
-                            {(() => { const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit({ ...grp.rows[0], remarks: grp.summaryText }); return (<><div style={{ fontWeight: '600' }}>{cleanRemarks}</div>{unitLabel && <span style={{ display: 'inline-block', marginTop: '3px', background: '#e0f2fe', color: '#0369a1', fontSize: '10.5px', fontWeight: '700', padding: '1px 7px', borderRadius: '999px' }}>Unit: {unitLabel}</span>}</>); })()}
+                            {(() => { const salaryLine = grp.rows.find((row) => String(row.account || '').trim().toLowerCase() === 'salaries payable'); const summaryRow = salaryLine || grp.rows[0]; const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit({ ...summaryRow, remarks: grp.summaryText }); return (<><div style={{ fontWeight: '600' }}>{cleanRemarks}</div>{unitLabel && <span style={{ display: 'inline-block', marginTop: '3px', background: '#e0f2fe', color: '#0369a1', fontSize: '10.5px', fontWeight: '700', padding: '1px 7px', borderRadius: '999px' }}>Unit: {unitLabel}</span>}</>); })()}
                             {hasTaxSplit && (
                               <div style={{ fontSize: '11px', color: '#0369a1', fontWeight: '700', marginTop: '2px' }}>
                                 Net {symbol}{formatINR(grp.netAmt)} + GST {symbol}{formatINR(grp.taxAmt)} = {symbol}{formatINR(grp.netAmt + grp.taxAmt)}
