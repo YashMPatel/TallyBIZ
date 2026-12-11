@@ -165,6 +165,42 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   const formatINR = (num: number) =>
     Math.abs(num).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+  const formatGlRemarksAndUnit = (row: GLEntryRow) => {
+    let rem = String(row.remarks || row.account || '');
+    const explicitUnit = String((row as any).division_name || (row as any).business_unit_name || (row as any).unit_name || '').trim();
+    let unitLabel = explicitUnit;
+
+    const reqMatch = rem.match(/REQ-\d+/i) || String(row.voucher_no || '').match(/REQ-\d+/i);
+    if (reqMatch) {
+      const reqCode = reqMatch[0].toUpperCase();
+      const matchedPays = payments.filter((p: any) =>
+        `${p.voucher_no || ''} ${p.remarks || ''} ${p.reference_no || ''}`.toUpperCase().includes(reqCode)
+      );
+      if (!unitLabel && matchedPays.length > 0) {
+        unitLabel = String((matchedPays[0] as any).division_name || (matchedPays[0] as any).unit_name || (matchedPays[0] as any).business_unit_name || '').trim();
+      }
+      if (rem.includes('Unit to disburse')) {
+        let bankSum = 0;
+        let cashSum = 0;
+        if (matchedPays.length > 0) {
+          for (const mp of matchedPays) {
+            const amt = Number((mp as any).paid_amount ?? (mp as any).amount ?? 0);
+            if (String(mp.mode_of_payment || '').toLowerCase() === 'cash') cashSum += amt;
+            else bankSum += amt;
+          }
+        } else {
+          bankSum = Number(row.debit || 0) + Number(row.credit || 0);
+        }
+        const parts: string[] = [];
+        if (bankSum > 0) parts.push(`Bank Transfer: ${symbol}${formatINR(bankSum)}`);
+        if (cashSum > 0) parts.push(`Cash: ${symbol}${formatINR(cashSum)}`);
+        rem = rem.replace(/\(Unit to disburse[^)]*\)/i, parts.length ? `(${parts.join(', ')})` : '');
+      }
+    }
+
+    return { cleanRemarks: rem, unitLabel };
+  };
+
   const masterLedgers = useMemo<LedgerRowItem[]>(() => {
     const items: LedgerRowItem[] = [];
     const seen = new Set<string>();
@@ -1018,7 +1054,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                           <td style={{ padding: '9px 10px', color: '#94a3b8' }}>•</td>
                           <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>{r.posting_date}</td>
                           <td style={{ padding: '9px 10px', fontWeight: '600' }}>{r.voucher_type} #{r.voucher_no}</td>
-                          <td style={{ padding: '9px 10px' }}>{r.remarks ? `${r.account} — ${r.remarks}` : r.account}</td>
+                          <td style={{ padding: '9px 10px' }}>{(() => { const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit(r); return (<><div>{r.remarks ? `${r.account} — ${cleanRemarks}` : r.account}</div>{unitLabel && <span style={{ display: 'inline-block', marginTop: '3px', background: '#e0f2fe', color: '#0369a1', fontSize: '10.5px', fontWeight: '700', padding: '1px 7px', borderRadius: '999px' }}>Unit: {unitLabel}</span>}</>); })()}</td>
                           <td style={{ padding: '9px 10px' }}>{r.party || '-'}</td>
                           <td style={{ padding: '9px 10px', textAlign: 'right', color: '#15803d', fontWeight: '700' }}>
                             {dr > 0 ? `+${symbol} ${formatINR(dr)}` : '-'}
@@ -1214,7 +1250,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                             {grp.voucher_type} #{grp.voucher_no}
                           </td>
                           <td style={{ padding: '10px 10px', color: '#334155' }}>
-                            <div style={{ fontWeight: '600' }}>{grp.summaryText}</div>
+                            {(() => { const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit({ ...grp.rows[0], remarks: grp.summaryText }); return (<><div style={{ fontWeight: '600' }}>{cleanRemarks}</div>{unitLabel && <span style={{ display: 'inline-block', marginTop: '3px', background: '#e0f2fe', color: '#0369a1', fontSize: '10.5px', fontWeight: '700', padding: '1px 7px', borderRadius: '999px' }}>Unit: {unitLabel}</span>}</>); })()}
                             {hasTaxSplit && (
                               <div style={{ fontSize: '11px', color: '#0369a1', fontWeight: '700', marginTop: '2px' }}>
                                 Net {symbol}{formatINR(grp.netAmt)} + GST {symbol}{formatINR(grp.taxAmt)} = {symbol}{formatINR(grp.netAmt + grp.taxAmt)}
