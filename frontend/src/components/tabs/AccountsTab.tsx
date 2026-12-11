@@ -229,16 +229,25 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       const hint = rows.map((r) => `${r.party_type || ''} ${r.account || ''} ${r.voucher_type || ''} ${r.remarks || ''}`).join(' ').toLowerCase();
       const net = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
 
-      if (hint.includes('partner') || lower.includes('partner')) {
+      const isBankOrOffice =
+        lower.includes('partner') || hint.includes('partner') ||
+        lower.includes('bank') || lower.includes('hdfc') || lower.includes('icici') ||
+        lower.includes('kotak') || lower.includes('sbi') || lower.includes('axis') ||
+        lower.includes('head office') || lower === 'ho' || lower.includes('branch') ||
+        lower.includes('cash') || lower.includes('capital') || lower.includes('loan');
+
+      if (isBankOrOffice) {
+        const isBank = lower.includes('bank') || lower.includes('hdfc') || lower.includes('icici') || lower.includes('kotak') || lower.includes('sbi') || lower.includes('axis');
+        const isBranch = lower.includes('head office') || lower === 'ho' || lower.includes('branch');
         items.push({
-          key: `PARTNER:${name}`,
+          key: `BANKCAP:${name}`,
           name,
-          underGroup: 'Capital Account (Partner)',
+          underGroup: isBank ? 'Bank Accounts' : isBranch ? 'Branch / Division Account' : 'Capital Account (Partner)',
           folder: 'BANK_CAPITAL',
           badgeColor: '#6d28d9',
           badgeBg: '#ede9fe',
           filterType: 'PARTY',
-          gstAndInfo: 'Partner Capital & Drawings',
+          gstAndInfo: isBank ? 'Bank Book & Transfers' : isBranch ? 'Head Office / Inter-Division Transfers' : 'Partner Capital & Drawings',
           netBalance: net,
           txCount: rows.length,
         });
@@ -1035,7 +1044,8 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                         ? (purchTaxMap.get(vNoKey) || purchFallbackMap.get(fbKey))
                         : (salesTaxMap.get(vNoKey) || purchTaxMap.get(vNoKey) || salesFallbackMap.get(fbKey) || purchFallbackMap.get(fbKey));
 
-                    if ((taxVal <= 0 || netVal <= 0) && matchedDoc) {
+                    const rowGross = grp.primaryDr > 0 ? grp.primaryDr : grp.primaryCr;
+                    if ((taxVal <= 0 || netVal <= 0) && matchedDoc && (matchedDoc.total <= 0 || Math.abs(matchedDoc.total - rowGross) < 1)) {
                       if (matchedDoc.net > 0 && matchedDoc.tax > 0) {
                         netVal = matchedDoc.net;
                         taxVal = matchedDoc.tax;
