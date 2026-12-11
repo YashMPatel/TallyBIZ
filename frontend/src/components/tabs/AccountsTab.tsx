@@ -15,7 +15,7 @@ import {
   Users,
   Wrench,
 } from 'lucide-react';
-import type { Customer, GLEntryRow, PurchaseInvoice, SalesInvoice, Supplier } from '../../types/erp';
+import type { Customer, GLEntryRow, PaymentEntry, PurchaseInvoice, SalesInvoice, Supplier } from '../../types/erp';
 import { exportToCSV } from '../../utils/erpHelpers';
 
 interface AccountsTabProps {
@@ -27,6 +27,7 @@ interface AccountsTabProps {
   bankAccounts?: any[];
   invoices?: SalesInvoice[];
   purchases?: PurchaseInvoice[];
+  payments?: PaymentEntry[];
   glAccountFilter: string;
   setGlAccountFilter: (filter: string) => void;
   glPartyFilter: string;
@@ -65,6 +66,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   partyOutstanding,
   bankAccounts = [],
   invoices = [],
+  payments = [],
   purchases = [],
   glAccountFilter,
   setGlAccountFilter,
@@ -214,8 +216,35 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       });
     }
 
+    // Collect Staff/Workers & Misc Contractors from Payments as well as GL
+    const payWorkerNames = new Set<string>();
+    const payMiscNames = new Set<string>();
+    const payNetMap = new Map<string, { net: number; count: number; info: string }>();
+
+    for (const p of payments) {
+      const pName = String(p.party_name || '').trim();
+      if (!pName || pName === '-') continue;
+      const pLower = pName.toLowerCase();
+      const ptLower = String(p.party_type || '').toLowerCase();
+      const amt = Number((p as any).paid_amount ?? (p as any).amount ?? (p as any).net_amount ?? 0);
+      const signed = p.payment_type === 'Receive' ? -amt : amt;
+
+      if (ptLower.includes('employee') || ptLower.includes('staff') || ptLower.includes('worker')) {
+        payWorkerNames.add(pName);
+      } else if (ptLower.includes('misc') || ptLower.includes('contractor') || ptLower.includes('other')) {
+        payMiscNames.add(pName);
+      }
+
+      const prev = payNetMap.get(pLower) || { net: 0, count: 0, info: p.party_type || 'Payment Ledger' };
+      prev.net += signed;
+      prev.count += 1;
+      payNetMap.set(pLower, prev);
+    }
+
     const extraParties = Array.from(new Set([
       ...allPartyNames,
+      ...Array.from(payWorkerNames),
+      ...Array.from(payMiscNames),
       ...glEntries.map((g) => g.party).filter((p): p is string => Boolean(p && p.trim() && p !== '-')),
     ]));
 
@@ -227,18 +256,22 @@ export const AccountsTab: FC<AccountsTabProps> = ({
 
       const rows = glEntries.filter((g) => (g.party || '').trim().toLowerCase() === lower);
       const hint = rows.map((r) => `${r.party_type || ''} ${r.account || ''} ${r.voucher_type || ''} ${r.remarks || ''}`).join(' ').toLowerCase();
-      const net = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
+      const glNet = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
+      const payStat = payNetMap.get(lower);
+      const net = rows.length > 0 ? glNet : (payStat?.net || 0);
+      const txCount = rows.length > 0 ? rows.length : (payStat?.count || 0);
 
       const isBankOrOffice =
         lower.includes('partner') || hint.includes('partner') ||
         lower.includes('bank') || lower.includes('hdfc') || lower.includes('icici') ||
         lower.includes('kotak') || lower.includes('sbi') || lower.includes('axis') ||
         lower.includes('head office') || lower === 'ho' || lower.includes('branch') ||
+        lower.includes('division') || lower.includes('unit') ||
         lower.includes('cash') || lower.includes('capital') || lower.includes('loan');
 
       if (isBankOrOffice) {
         const isBank = lower.includes('bank') || lower.includes('hdfc') || lower.includes('icici') || lower.includes('kotak') || lower.includes('sbi') || lower.includes('axis');
-        const isBranch = lower.includes('head office') || lower === 'ho' || lower.includes('branch');
+        const isBranch = lower.includes('head office') || lower === 'ho' || lower.includes('branch') || lower.includes('division') || lower.includes('unit');
         items.push({
           key: `BANKCAP:${name}`,
           name,
@@ -249,9 +282,12 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           filterType: 'PARTY',
           gstAndInfo: isBank ? 'Bank Book & Transfers' : isBranch ? 'Head Office / Inter-Division Transfers' : 'Partner Capital & Drawings',
           netBalance: net,
-          txCount: rows.length,
+          txCount,
         });
-      } else if (hint.includes('salary') || hint.includes('wages') || hint.includes('worker') || hint.includes('staff') || hint.includes('employee')) {
+      } else if (
+        payWorkerNames.has(name) ||
+        hint.includes('salary') || hint.includes('wages') || hint.includes('worker') || hint.includes('staff') || hint.includes('employee')
+      ) {
         items.push({
           key: `STAFF:${name}`,
           name,
@@ -262,7 +298,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           filterType: 'PARTY',
           gstAndInfo: 'Employee Payroll & Advances',
           netBalance: net,
-          txCount: rows.length,
+          txCount,
         });
       } else {
         items.push({
@@ -275,7 +311,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           filterType: 'PARTY',
           gstAndInfo: 'Transport, Canteen & Service Contractors',
           netBalance: net,
-          txCount: rows.length,
+          txCount,
         });
       }
     }
@@ -329,7 +365,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     }
 
     return items;
-  }, [customers, suppliers, partyOutstanding, allPartyNames, glEntries, bankAccounts]);
+  }, [customers, suppliers, partyOutstanding, allPartyNames, glEntries, bankAccounts, payments]);
 
   const folderCards = useMemo(() => {
     const calcStats = (fn: (i: LedgerRowItem) => boolean) => {

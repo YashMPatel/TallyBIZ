@@ -2018,6 +2018,7 @@ function MainERPApp() {
               bankAccounts={bankAccountsList}
               invoices={invoices}
               purchases={purchases}
+              payments={payments}
               glAccountFilter={glAccountFilter}
               setGlAccountFilter={setGlAccountFilter}
               glPartyFilter={glPartyFilter}
