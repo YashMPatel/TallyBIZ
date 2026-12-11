@@ -92,6 +92,45 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   const [periodPreset, setPeriodPreset] = useState<'ALL' | 'TODAY' | 'THIS_MONTH' | 'LAST_MONTH' | 'THIS_YEAR' | 'FY_2026_27' | 'FY_2025_26'>('ALL');
   const [expandedVouchers, setExpandedVouchers] = useState<Record<string, boolean>>({});
   const [groupByVoucher, setGroupByVoucher] = useState<boolean>(true);
+  const [allGlCache, setAllGlCache] = useState<GLEntryRow[]>(() =>
+    glPartyFilter === 'all' && glAccountFilter === 'all' ? glEntries : []
+  );
+  const [workerMasterNames, setWorkerMasterNames] = useState<string[]>([]);
+
+  // Preserve full consolidated GL snapshot whenever unfiltered glEntries load so Back never loses other ledgers
+  useEffect(() => {
+    if (glPartyFilter === 'all' && glAccountFilter === 'all' && glEntries.length > 0) {
+      setAllGlCache(glEntries);
+    }
+  }, [glEntries, glPartyFilter, glAccountFilter]);
+
+  // Fetch all registered Workers / Staff master names so STAFF & WORKERS shows complete roster
+  useEffect(() => {
+    const token = localStorage.getItem('access_token');
+    const compId = localStorage.getItem('active_company_id') || '';
+    if (!token) return;
+    const hdrs: Record<string, string> = { Authorization: `Bearer ${token}` };
+    const q = compId ? `?company_id=${compId}` : '';
+    const base = (import.meta as any).env?.VITE_API_URL || 'http://127.0.0.1:8000/api';
+    Promise.allSettled([
+      fetch(`${base}/production/workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
+      fetch(`${base}/accounts/workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
+      fetch(`${base}/accounts/employees/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
+    ]).then((results) => {
+      const names = new Set<string>();
+      for (const res of results) {
+        if (res.status !== 'fulfilled') continue;
+        const arr = Array.isArray(res.value) ? res.value : Array.isArray(res.value?.results) ? res.value.results : [];
+        for (const w of arr) {
+          const n = String(w.name || w.worker_name || w.employee_name || w.full_name || '').trim();
+          if (n) names.add(n);
+        }
+      }
+      if (names.size > 0) setWorkerMasterNames(Array.from(names));
+    });
+  }, []);
+
+  const directoryGl = allGlCache.length > 0 ? allGlCache : glEntries;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -101,6 +140,8 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (viewStep === 'STATEMENT') {
         e.preventDefault();
         e.stopImmediatePropagation();
+        setGlPartyFilter('all');
+        setGlAccountFilter('all');
         setViewStep('LIST');
       } else if (viewStep === 'LIST') {
         e.preventDefault();
@@ -155,7 +196,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (!name) continue;
       const lower = name.toLowerCase();
       seen.add(`P:${lower}`);
-      const partyRows = glEntries.filter((g) => (g.party || '').trim().toLowerCase() === lower);
+      const partyRows = directoryGl.filter((g) => (g.party || '').trim().toLowerCase() === lower);
       const debtorRows = partyRows.filter((g) => (g.account || '').toLowerCase() === 'debtors');
       const glNet = debtorRows.reduce((s, r) => s + Number(r.debit || 0) - Number(r.credit || 0), 0);
       const custObjBal = Number((c as any).outstanding_balance ?? (c as any).balance ?? 0);
@@ -188,7 +229,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (!name) continue;
       const lower = name.toLowerCase();
       seen.add(`P:${lower}`);
-      const partyRows = glEntries.filter((g) => (g.party || '').trim().toLowerCase() === lower);
+      const partyRows = directoryGl.filter((g) => (g.party || '').trim().toLowerCase() === lower);
       const creditorRows = partyRows.filter((g) => (g.account || '').toLowerCase() === 'creditors');
       const glNet = creditorRows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
       const suppObjBal = Number((s as any).outstanding_balance ?? (s as any).balance ?? 0);
@@ -244,8 +285,9 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     const extraParties = Array.from(new Set([
       ...allPartyNames,
       ...Array.from(payWorkerNames),
+      ...workerMasterNames,
       ...Array.from(payMiscNames),
-      ...glEntries.map((g) => g.party).filter((p): p is string => Boolean(p && p.trim() && p !== '-')),
+      ...directoryGl.map((g) => g.party).filter((p): p is string => Boolean(p && p.trim() && p !== '-')),
     ]));
 
     for (const rawName of extraParties) {
@@ -254,7 +296,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (seen.has(`P:${lower}`)) continue;
       seen.add(`P:${lower}`);
 
-      const rows = glEntries.filter((g) => (g.party || '').trim().toLowerCase() === lower);
+      const rows = directoryGl.filter((g) => (g.party || '').trim().toLowerCase() === lower);
       const hint = rows.map((r) => `${r.party_type || ''} ${r.account || ''} ${r.voucher_type || ''} ${r.remarks || ''}`).join(' ').toLowerCase();
       const glNet = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
       const payStat = payNetMap.get(lower);
@@ -285,7 +327,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           txCount,
         });
       } else if (
-        payWorkerNames.has(name) ||
+        payWorkerNames.has(name) || workerMasterNames.some((w) => w.toLowerCase() === lower) ||
         hint.includes('salary') || hint.includes('wages') || hint.includes('worker') || hint.includes('staff') || hint.includes('employee')
       ) {
         items.push({
@@ -328,7 +370,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       'Cash Account',
       'Bank Account',
       ...bankAccounts.map((b: any) => b.account_name ? `Bank - ${b.account_name}` : '').filter(Boolean),
-      ...glEntries.map((g) => g.account).filter(Boolean),
+      ...directoryGl.map((g) => g.account).filter(Boolean),
     ]));
 
     for (const acc of allAccounts) {
@@ -336,7 +378,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (seen.has(`A:${lower}`) || lower === 'debtors' || lower === 'creditors') continue;
       seen.add(`A:${lower}`);
 
-      const rows = glEntries.filter((g) => (g.account || '').trim().toLowerCase() === lower);
+      const rows = directoryGl.filter((g) => (g.account || '').trim().toLowerCase() === lower);
       const net = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
 
       const isBankOrCap = lower.includes('bank') || lower.includes('cash') || lower.includes('capital') || lower.includes('loan') || lower.includes('asset');
@@ -365,7 +407,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     }
 
     return items;
-  }, [customers, suppliers, partyOutstanding, allPartyNames, glEntries, bankAccounts, payments]);
+  }, [customers, suppliers, partyOutstanding, allPartyNames, directoryGl, bankAccounts, payments, workerMasterNames]);
 
   const folderCards = useMemo(() => {
     const calcStats = (fn: (i: LedgerRowItem) => boolean) => {
@@ -558,12 +600,10 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           {viewStep !== 'FOLDERS' && (
             <button
               onClick={() => {
+                setGlPartyFilter('all');
+                setGlAccountFilter('all');
                 if (viewStep === 'STATEMENT') setViewStep('LIST');
-                else {
-                  setGlPartyFilter('all');
-                  setGlAccountFilter('all');
-                  setViewStep('FOLDERS');
-                }
+                else setViewStep('FOLDERS');
               }}
               style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#f1f5f9', color: '#0f172a', border: '1px solid #cbd5e1', padding: '9px 14px', borderRadius: '6px', cursor: 'pointer', fontWeight: '700', fontSize: '13px' }}
             >
