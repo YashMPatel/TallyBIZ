@@ -96,6 +96,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     glPartyFilter === 'all' && glAccountFilter === 'all' ? glEntries : []
   );
   const [workerMasterNames, setWorkerMasterNames] = useState<string[]>([]);
+  const [staffPayrollMap, setStaffPayrollMap] = useState<Record<string, { net: number; count: number; info: string }>>({});
 
   // Preserve full consolidated GL snapshot whenever unfiltered glEntries load so Back never loses other ledgers
   useEffect(() => {
@@ -127,6 +128,42 @@ export const AccountsTab: FC<AccountsTabProps> = ({
         }
       }
       if (names.size > 0) setWorkerMasterNames(Array.from(names));
+    });
+
+    // Also fetch Petty Cash / Salary Sheet requests to populate all workers (e.g. Sudhanshu Dev, Naishadh Vanand, Suresh Vanakar)
+    Promise.allSettled([
+      fetch(`${base}/accounts/petty-cash-requests/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
+      fetch(`${base}/accounts/fund-requests/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
+      fetch(`${base}/accounts/petty-cash/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
+    ]).then((results) => {
+      const pMap: Record<string, { net: number; count: number; info: string }> = {};
+      const addStaff = (rawName: any, amtVal: any, modeInfo: string) => {
+        const clean = String(rawName || '').trim();
+        if (!clean || clean === '-' || clean.toLowerCase().includes('division') || clean.toLowerCase().includes('head office')) return;
+        const key = clean.toLowerCase();
+        if (!pMap[key]) pMap[key] = { net: 0, count: 0, info: modeInfo || 'Employee Payroll & Advances' };
+        pMap[key].net += Number(amtVal || 0);
+        pMap[key].count += 1;
+        if (modeInfo) pMap[key].info = modeInfo;
+      };
+      for (const res of results) {
+        if (res.status !== 'fulfilled') continue;
+        const arr = Array.isArray(res.value) ? res.value : Array.isArray(res.value?.results) ? res.value.results : [];
+        for (const req of arr) {
+          const lineItems = req.items || req.slips || req.entries || req.workers || [];
+          if (Array.isArray(lineItems) && lineItems.length > 0) {
+            for (const it of lineItems) {
+              const wName = it.worker_name || it.employee_name || it.payee_name || it.name;
+              const netAmt = it.net_salary ?? it.net_amount ?? it.amount ?? 0;
+              const modeStr = [it.payment_mode || it.mode, it.account_no || it.upi_id].filter(Boolean).join(' • ');
+              addStaff(wName, netAmt, modeStr || 'Salary Sheet Payout');
+            }
+          } else if (req.payee_name || req.worker_name || req.employee_name) {
+            addStaff(req.payee_name || req.worker_name || req.employee_name, req.amount || req.net_amount, req.head || req.category || 'Petty Cash / Advance');
+          }
+        }
+      }
+      if (Object.keys(pMap).length > 0) setStaffPayrollMap(pMap);
     });
   }, []);
 
@@ -179,23 +216,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (!unitLabel && matchedPays.length > 0) {
         unitLabel = String((matchedPays[0] as any).division_name || (matchedPays[0] as any).unit_name || (matchedPays[0] as any).business_unit_name || '').trim();
       }
-      if (rem.includes('Unit to disburse')) {
-        let bankSum = 0;
-        let cashSum = 0;
-        if (matchedPays.length > 0) {
-          for (const mp of matchedPays) {
-            const amt = Number((mp as any).paid_amount ?? (mp as any).amount ?? 0);
-            if (String(mp.mode_of_payment || '').toLowerCase() === 'cash') cashSum += amt;
-            else bankSum += amt;
-          }
-        } else {
-          bankSum = Number(row.debit || 0) + Number(row.credit || 0);
-        }
-        const parts: string[] = [];
-        if (bankSum > 0) parts.push(`Bank Transfer: ${symbol}${formatINR(bankSum)}`);
-        if (cashSum > 0) parts.push(`Cash: ${symbol}${formatINR(cashSum)}`);
-        rem = rem.replace(/\(Unit to disburse[^)]*\)/i, parts.length ? `(${parts.join(', ')})` : '');
-      }
+
     }
 
     return { cleanRemarks: rem, unitLabel };
@@ -322,6 +343,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       ...allPartyNames,
       ...Array.from(payWorkerNames),
       ...workerMasterNames,
+      ...Object.keys(staffPayrollMap),
       ...Array.from(payMiscNames),
       ...directoryGl.map((g) => g.party).filter((p): p is string => Boolean(p && p.trim() && p !== '-')),
     ]));
@@ -335,7 +357,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       const rows = directoryGl.filter((g) => (g.party || '').trim().toLowerCase() === lower);
       const hint = rows.map((r) => `${r.party_type || ''} ${r.account || ''} ${r.voucher_type || ''} ${r.remarks || ''}`).join(' ').toLowerCase();
       const glNet = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
-      const payStat = payNetMap.get(lower);
+      const payStat = payNetMap.get(lower) || staffPayrollMap[lower];
       const net = rows.length > 0 ? glNet : (payStat?.net || 0);
       const txCount = rows.length > 0 ? rows.length : (payStat?.count || 0);
 
@@ -363,7 +385,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           txCount,
         });
       } else if (
-        payWorkerNames.has(name) || workerMasterNames.some((w) => w.toLowerCase() === lower) ||
+        payWorkerNames.has(name) || workerMasterNames.some((w) => w.toLowerCase() === lower) || Boolean(staffPayrollMap[lower]) ||
         hint.includes('salary') || hint.includes('wages') || hint.includes('worker') || hint.includes('staff') || hint.includes('employee')
       ) {
         items.push({
@@ -374,7 +396,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           badgeColor: '#0f766e',
           badgeBg: '#ccfbf1',
           filterType: 'PARTY',
-          gstAndInfo: 'Employee Payroll & Advances',
+          gstAndInfo: staffPayrollMap[lower]?.info || 'Employee Payroll & Advances',
           netBalance: net,
           txCount,
         });
@@ -443,7 +465,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     }
 
     return items;
-  }, [customers, suppliers, partyOutstanding, allPartyNames, directoryGl, bankAccounts, payments, workerMasterNames]);
+  }, [customers, suppliers, partyOutstanding, allPartyNames, directoryGl, bankAccounts, payments, workerMasterNames, staffPayrollMap]);
 
   const folderCards = useMemo(() => {
     const calcStats = (fn: (i: LedgerRowItem) => boolean) => {
