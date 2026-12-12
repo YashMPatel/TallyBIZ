@@ -720,3 +720,98 @@ class SalaryRequestGLTests(TestCase):
         self.assertEqual(list_res.status_code, 200)
         kotak = next(b for b in list_res.data if b['id'] == unit_bank.id)
         self.assertEqual(kotak['available_balance'], 400000.0)
+
+    def test_unit_expense_paid_from_unit_bank_deducts_unit_bank_directly(self):
+        mfg_unit = BusinessUnit.objects.get(company=self.company, unit_type='MANUFACTURING')
+        unit_bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=mfg_unit,
+            account_name='ICICI Unit Division',
+            opening_balance='1580000.00',
+        )
+        exp_req = DepartmentRequest.objects.create(
+            company=self.company,
+            from_unit=mfg_unit,
+            request_no='REQ-0004',
+            posting_date='2026-12-12',
+            request_type='EXPENSE',
+            title='Electricity, Gas & Utility Bills - Torrent Power Bill',
+            line_items=[{'worker_name': 'Torrent Power Bill', 'payout_mode': 'BANK', 'amount': 540000}],
+            amount=Decimal('540000.00'),
+            status='APPROVED',
+            requested_by='manis',
+        )
+        user = get_user_model().objects.create_user(
+            username='mfg-expense-payer',
+            first_name='Manish',
+            last_name='Patel',
+            password='test-password',
+        )
+        user.profile.company = self.company
+        user.profile.role = 'ADMIN'
+        user.profile.is_approved = True
+        user.profile.save()
+
+        pay_req = APIRequestFactory().post(
+            f'/api/accounts/requests/{exp_req.id}/resolve/?company_id={self.company.id}',
+            {
+                'action': 'PAY_AND_POST',
+                'payment_mode': 'BANK',
+                'bank_account_id': unit_bank.id,
+            },
+            format='json',
+        )
+        force_authenticate(pay_req, user=user)
+        pay_res = DepartmentRequestResolveAPIView.as_view()(pay_req, pk=exp_req.id)
+
+        self.assertEqual(pay_res.status_code, 200)
+        self.assertEqual(unit_bank.get_available_balance(), Decimal('1040000.00'))
+        self.assertFalse(GLEntry.objects.filter(
+            company=self.company,
+            voucher_no='REQ-0004',
+            account='Inter-Division Receivable',
+            is_cancelled=False,
+        ).exists())
+        self.assertTrue(GLEntry.objects.filter(
+            company=self.company,
+            unit=mfg_unit,
+            voucher_no='REQ-0004',
+            account=unit_bank.ledger_name,
+            credit=Decimal('540000.00'),
+            is_cancelled=False,
+        ).exists())
+
+    def test_repair_unit_expense_gl_fixes_misattributed_ho_settlement(self):
+        mfg_unit = BusinessUnit.objects.get(company=self.company, unit_type='MANUFACTURING')
+        ho_unit = BusinessUnit.objects.get(company=self.company, unit_type='HO')
+        unit_bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=mfg_unit,
+            account_name='ICICI Unit Division',
+            opening_balance='1580000.00',
+        )
+        DepartmentRequest.objects.create(
+            company=self.company,
+            from_unit=mfg_unit,
+            to_unit=ho_unit,
+            request_no='REQ-0004',
+            posting_date='2026-12-12',
+            request_type='EXPENSE',
+            title='Electricity, Gas & Utility Bills - Torrent Power Bill',
+            line_items=[{'worker_name': 'Torrent Power Bill', 'payout_mode': 'BANK', 'amount': 540000}],
+            amount=Decimal('540000.00'),
+            status='CLOSED',
+            payment_mode='Bank (ICICI Unit Division)',
+            gl_posted=True,
+        )
+        # Simulate prior mis-posted HO unit credit on ICICI Unit Division
+        GLEntry.objects.create(company=self.company, unit=ho_unit, posting_date='2026-12-12', account='Inter-Division Receivable', party_type='Division', party=mfg_unit.name, voucher_type='Request Settlement', voucher_no='REQ-0004', debit='540000.00', credit='0.00')
+        GLEntry.objects.create(company=self.company, unit=ho_unit, posting_date='2026-12-12', account=unit_bank.ledger_name, voucher_type='Request Settlement', voucher_no='REQ-0004', debit='0.00', credit='540000.00')
+        GLEntry.objects.create(company=self.company, unit=mfg_unit, posting_date='2026-12-12', account='Unit Operating Expenses', party_type='Department', party=mfg_unit.name, voucher_type='Request Settlement', voucher_no='REQ-0004', debit='540000.00', credit='0.00')
+        GLEntry.objects.create(company=self.company, unit=mfg_unit, posting_date='2026-12-12', account='Inter-Division Payable', party_type='Division', party=ho_unit.name, voucher_type='Request Settlement', voucher_no='REQ-0004', debit='0.00', credit='540000.00')
+
+        self.assertEqual(unit_bank.get_available_balance(), Decimal('1580000.00'))
+
+        call_command('repair_unit_expense_gl', request_no='REQ-0004', company_id=self.company.id, stdout=StringIO())
+
+        self.assertEqual(unit_bank.get_available_balance(), Decimal('1040000.00'))

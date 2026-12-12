@@ -379,8 +379,8 @@ class CompanyBankAccount(models.Model):
         dr = agg['dr'] or Decimal('0.00')
         cr = agg['cr'] or Decimal('0.00')
         has_opening_gl = qs.filter(voucher_type='Opening Balance').exists()
-        unposted_opening = Decimal('0.00') if has_opening_gl else (self.opening_balance or Decimal('0.00'))
-        return (unposted_opening + dr - cr).quantize(Decimal('0.01'))
+        unposted_opening = Decimal('0.00') if has_opening_gl else Decimal(str(self.opening_balance or '0.00'))
+        return (unposted_opening + Decimal(str(dr)) - Decimal(str(cr))).quantize(Decimal('0.01'))
 
     def __str__(self):
         return f"{self.account_name} ({self.get_purpose_display()})"

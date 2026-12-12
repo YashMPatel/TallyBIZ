@@ -849,6 +849,64 @@ class DepartmentRequestListCreateAPIView(APIView):
             current_approver_role=req_approver,
             requested_by=req_user,
         )
+
+        # Direct expense payout from Unit's own Bank Account when explicitly requested.
+        if req_type == 'EXPENSE' and bool(data.get('pay_directly_from_unit_bank')) and calc_amt > 0:
+            bank_id = data.get('bank_account_id')
+            unit_bank = (
+                CompanyBankAccount.objects.select_for_update().filter(
+                    company=comp, id=bank_id, unit=from_u, is_active=True
+                ).first()
+                if bank_id
+                else CompanyBankAccount.objects.select_for_update().filter(
+                    company=comp, unit=from_u, is_active=True
+                ).first()
+            )
+            if not unit_bank:
+                raise ValueError(f'No active Unit Bank account found for {from_u.name}.')
+            avail_bank = unit_bank.get_available_balance()
+            if avail_bank < calc_amt:
+                return Response(
+                    {'error': f'Insufficient balance in {unit_bank.account_name}. Available: ₹{avail_bank:,.2f}, Required: ₹{calc_amt:,.2f}'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            payee_name = ''
+            if line_items and isinstance(line_items[0], dict):
+                payee_name = str(line_items[0].get('worker_name') or line_items[0].get('payee_name') or '').strip()
+            pay_cnt = PaymentEntry.objects.filter(company=comp).count() + 1
+            pvno = f"PAY-{pay_cnt:04d}"
+            mode_label = f"Bank ({unit_bank.account_name})"
+            PaymentEntry.objects.create(
+                company=comp, unit=from_u, voucher_no=pvno, posting_date=p_date,
+                payment_type='Pay', party_type='Payee', party_name=payee_name or from_u.name,
+                mode_of_payment=mode_label, paid_amount=calc_amt, reference_no=req_no,
+                remarks=f"{obj.title} ({mode_label})"
+            )
+            GLEntry.objects.create(
+                company=comp, unit=from_u, posting_date=p_date,
+                account='Unit Operating Expenses', party_type='Payee', party=payee_name or from_u.name,
+                voucher_type='Request Settlement', voucher_no=req_no,
+                against=unit_bank.ledger_name, debit=calc_amt, credit=Decimal('0.00'),
+                remarks=f"{obj.title} ({req_no})"
+            )
+            GLEntry.objects.create(
+                company=comp, unit=from_u, posting_date=p_date,
+                account=unit_bank.ledger_name, party_type=None, party=None,
+                voucher_type='Request Settlement', voucher_no=req_no,
+                against='Unit Operating Expenses', debit=Decimal('0.00'), credit=calc_amt,
+                remarks=f"Paid {req_no} via {unit_bank.account_name}: {obj.title}"
+            )
+            obj.status = 'COMPLETED_PAID'
+            obj.payment_mode = mode_label
+            obj.payment_ref_no = req_no
+            obj.gl_posted = True
+            obj.resolved_by = req_user
+            obj.resolution_note = f"Paid directly from {unit_bank.account_name} ({req_no})."
+            obj.save(update_fields=[
+                'status', 'payment_mode', 'payment_ref_no', 'gl_posted',
+                'resolved_by', 'resolution_note', 'updated_at',
+            ])
+
         return Response({
             'id': obj.id,
             'request_no': obj.request_no,
@@ -1224,17 +1282,26 @@ class DepartmentRequestResolveAPIView(APIView):
             return Response({'error': 'Transfer amount must be greater than zero.'}, status=status.HTTP_400_BAD_REQUEST)
         ho_unit = BusinessUnit.objects.filter(company=comp, unit_type='HO').first() or req_obj.from_unit
 
+        bank_obj = None
         if payment_mode == 'CASH':
             pay_ledger = 'Cash-in-Hand'
             mode_label = 'Cash'
         else:
             bank_obj = (
-                CompanyBankAccount.objects.filter(company=comp, id=bank_account_id).first()
+                CompanyBankAccount.objects.select_for_update().filter(company=comp, id=bank_account_id, is_active=True).first()
                 if bank_account_id
-                else CompanyBankAccount.objects.filter(company=comp, is_active=True).first()
+                else CompanyBankAccount.objects.select_for_update().filter(company=comp, unit=req_obj.from_unit, is_active=True).first()
+                or CompanyBankAccount.objects.select_for_update().filter(company=comp, is_active=True).first()
             )
             pay_ledger = bank_obj.ledger_name if bank_obj else 'Bank Account'
             mode_label = f"Bank ({bank_obj.account_name})" if bank_obj else 'Bank'
+            if payment_mode != 'FUND_UNIT_BANK' and bank_obj:
+                avail_bank = bank_obj.get_available_balance()
+                if avail_bank < amt:
+                    return Response(
+                        {'error': f"Insufficient balance in {bank_obj.account_name}. Available: ₹{avail_bank:,.2f}, Required: ₹{amt:,.2f}"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
         if amt > 0 and req_obj.request_type in ('SALARY', 'EXPENSE', 'PETTY_TOPUP'):
             if payment_mode == 'FUND_UNIT_BANK':
@@ -1324,18 +1391,52 @@ class DepartmentRequestResolveAPIView(APIView):
                 GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Inter-Division Payable', party_type='Division', party=ho_unit.name, voucher_type='Petty Cash Allocation', voucher_no=vno, against='Unit Petty Cash', debit=Decimal('0.00'), credit=amt, remarks=f"Payable for {req_obj.request_no}")
             else:
                 exp_acc = 'Worker Wages & Salary' if req_obj.request_type == 'SALARY' else 'Unit Operating Expenses'
-                pay_cnt = PaymentEntry.objects.filter(company=comp).count() + 1
-                pvno = f"PAY-{pay_cnt:04d}"
-                PaymentEntry.objects.create(
-                    company=comp, unit=ho_unit, voucher_no=pvno, posting_date=p_date,
-                    payment_type='Pay', party_type='Unit Expense', party_name=f"{req_obj.from_unit.name} ({exp_acc})",
-                    mode_of_payment=mode_label, paid_amount=amt, reference_no=ref_no,
-                    remarks=f"{req_obj.title} ({mode_label}) — {note}"
-                )
-                GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account='Inter-Division Receivable', party_type='Division', party=req_obj.from_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=pay_ledger, debit=amt, credit=Decimal('0.00'), remarks=f"Paid via {mode_label} for {req_obj.from_unit.name}: {req_obj.title}")
-                GLEntry.objects.create(company=comp, unit=ho_unit, posting_date=p_date, account=pay_ledger, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=req_obj.from_unit.name, debit=Decimal('0.00'), credit=amt, remarks=f"Paid {req_obj.request_no} ({mode_label}): {req_obj.title}")
-                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account=exp_acc, party_type='Department', party=req_obj.from_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against='Accounts Dept', debit=amt, credit=Decimal('0.00'), remarks=f"{req_obj.title} ({req_obj.request_no})")
-                GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Inter-Division Payable', party_type='Division', party=ho_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=exp_acc, debit=Decimal('0.00'), credit=amt, remarks=f"Payable to HO for {req_obj.request_no}")
+                payee_name = ''
+                if isinstance(req_obj.line_items, list) and req_obj.line_items and isinstance(req_obj.line_items[0], dict):
+                    payee_name = str(
+                        req_obj.line_items[0].get('worker_name')
+                        or req_obj.line_items[0].get('payee_name')
+                        or ''
+                    ).strip()
+                bank_unit = (bank_obj.unit if bank_obj and bank_obj.unit else ho_unit) if payment_mode != 'CASH' else ho_unit
+
+                if payment_mode != 'CASH' and bank_obj and bank_unit and bank_unit.id == req_obj.from_unit_id:
+                    # Paid directly from the Unit's own Bank Account: credit that Unit Bank directly (no HO inter-division entry).
+                    pay_cnt = PaymentEntry.objects.filter(company=comp).count() + 1
+                    pvno = f"PAY-{pay_cnt:04d}"
+                    PaymentEntry.objects.create(
+                        company=comp, unit=req_obj.from_unit, voucher_no=pvno, posting_date=p_date,
+                        payment_type='Pay', party_type='Payee', party_name=payee_name or req_obj.from_unit.name,
+                        mode_of_payment=mode_label, paid_amount=amt, reference_no=ref_no,
+                        remarks=f"{req_obj.title} ({mode_label}) — {note}"
+                    )
+                    GLEntry.objects.create(
+                        company=comp, unit=req_obj.from_unit, posting_date=p_date,
+                        account=exp_acc, party_type='Payee', party=payee_name or req_obj.from_unit.name,
+                        voucher_type='Request Settlement', voucher_no=req_obj.request_no,
+                        against=pay_ledger, debit=amt, credit=Decimal('0.00'),
+                        remarks=f"{req_obj.title} ({req_obj.request_no})"
+                    )
+                    GLEntry.objects.create(
+                        company=comp, unit=req_obj.from_unit, posting_date=p_date,
+                        account=pay_ledger, party_type=None, party=None,
+                        voucher_type='Request Settlement', voucher_no=req_obj.request_no,
+                        against=exp_acc, debit=Decimal('0.00'), credit=amt,
+                        remarks=f"Paid {req_obj.request_no} ({mode_label}): {req_obj.title}"
+                    )
+                else:
+                    pay_cnt = PaymentEntry.objects.filter(company=comp).count() + 1
+                    pvno = f"PAY-{pay_cnt:04d}"
+                    PaymentEntry.objects.create(
+                        company=comp, unit=bank_unit, voucher_no=pvno, posting_date=p_date,
+                        payment_type='Pay', party_type='Unit Expense', party_name=f"{req_obj.from_unit.name} ({exp_acc})",
+                        mode_of_payment=mode_label, paid_amount=amt, reference_no=ref_no,
+                        remarks=f"{req_obj.title} ({mode_label}) — {note}"
+                    )
+                    GLEntry.objects.create(company=comp, unit=bank_unit, posting_date=p_date, account='Inter-Division Receivable', party_type='Division', party=req_obj.from_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=pay_ledger, debit=amt, credit=Decimal('0.00'), remarks=f"Paid via {mode_label} for {req_obj.from_unit.name}: {req_obj.title}")
+                    GLEntry.objects.create(company=comp, unit=bank_unit, posting_date=p_date, account=pay_ledger, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=req_obj.from_unit.name, debit=Decimal('0.00'), credit=amt, remarks=f"Paid {req_obj.request_no} ({mode_label}): {req_obj.title}")
+                    GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account=exp_acc, party_type='Payee', party=payee_name or req_obj.from_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against='Accounts Dept', debit=amt, credit=Decimal('0.00'), remarks=f"{req_obj.title} ({req_obj.request_no})")
+                    GLEntry.objects.create(company=comp, unit=req_obj.from_unit, posting_date=p_date, account='Inter-Division Payable', party_type='Division', party=bank_unit.name, voucher_type='Request Settlement', voucher_no=req_obj.request_no, against=exp_acc, debit=Decimal('0.00'), credit=amt, remarks=f"Payable to {bank_unit.name} for {req_obj.request_no}")
 
         req_obj.status = 'COMPLETED_PAID'
         req_obj.resolved_by = actor_name
