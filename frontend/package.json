@@ -1,5 +1,5 @@
 {
-  "name": "frontend",
+  "name": "tallybiz-erp",
   "private": true,
   "version": "1.1.1",
   "type": "module",
@@ -54,11 +54,12 @@
       "icon": "public/pwa-512x512.png"
     },
     "nsis": {
-      "oneClick": true,
+      "oneClick": false,
+      "perMachine": true,
+      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "TallyBIZ ERP",
-      "perMachine": false
+      "shortcutName": "TallyBIZ ERP"
     }
   }
 }
