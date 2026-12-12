@@ -16,7 +16,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { Customer, GLEntryRow, PaymentEntry, PurchaseInvoice, SalesInvoice, Supplier } from '../../types/erp';
-import { exportToCSV } from '../../utils/erpHelpers';
+import { API_BASE, exportToCSV } from '../../utils/erpHelpers';
 import {
   buildSalaryRequestLedgerRows,
   buildStatementVoucherGroups,
@@ -151,26 +151,23 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     const hdrs: Record<string, string> = { Authorization: `Bearer ${token}` };
     hdrs['X-Company-Id'] = compId;
     const q = `?company_id=${encodeURIComponent(compId)}`;
-    const base = (import.meta as any).env?.VITE_API_URL || 'http://127.0.0.1:8000/api';
     Promise.allSettled([
-      fetch(`${base}/production/workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
-      fetch(`${base}/accounts/unit-workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : { workers: [] })),
-      fetch(`${base}/accounts/employees/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
-      fetch(`${base}/accounts/requests/${q}`, { headers: hdrs }).then((r) => {
+      fetch(`${API_BASE}/accounts/unit-workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : { workers: [] })),
+      fetch(`${API_BASE}/accounts/requests/${q}`, { headers: hdrs }).then((r) => {
         if (!r.ok) throw new Error(`Salary request list failed with HTTP ${r.status}.`);
         return r.json();
       }),
     ]).then((results) => {
       if (cancelled) return;
       const names = new Set<string>();
-      for (const res of results.slice(0, 3)) {
-        if (res.status !== 'fulfilled') continue;
-        const arr = Array.isArray(res.value)
-          ? res.value
-          : Array.isArray(res.value?.workers)
-            ? res.value.workers
-            : Array.isArray(res.value?.results)
-              ? res.value.results
+      const workersRes = results[0];
+      if (workersRes?.status === 'fulfilled') {
+        const arr = Array.isArray(workersRes.value)
+          ? workersRes.value
+          : Array.isArray(workersRes.value?.workers)
+            ? workersRes.value.workers
+            : Array.isArray(workersRes.value?.results)
+              ? workersRes.value.results
               : [];
         for (const w of arr) {
           const n = String(w.name || w.worker_name || w.employee_name || w.full_name || '').replace(/[\s\u00A0]+/g, ' ').trim();
@@ -179,7 +176,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       }
       setWorkerMasterNames(Array.from(names));
 
-      const requestResult = results[3];
+      const requestResult = results[1];
       const requests = requestResult?.status === 'fulfilled'
         ? Array.isArray(requestResult.value)
           ? requestResult.value

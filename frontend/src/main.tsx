@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 import axios from 'axios'
+import { API_BASE } from './utils/erpHelpers'
 
 let isRedirectingToLogin = false;
 
@@ -49,11 +50,12 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       ? await originalFetch(rawUrl, { ...init, headers })
       : await originalFetch(new Request(rawUrl, input), init);
 
-    // Only a rejected token means the session expired; a tokenless 401 (login screen) must not reload.
+    // Only a rejected real JWT on our configured API_BASE means the session expired.
     if (
       token &&
+      !token.startsWith('offline-token-') &&
       response.status === 401 &&
-      rawUrl.includes('/api/') &&
+      rawUrl.startsWith(API_BASE) &&
       !rawUrl.includes('/auth/login') &&
       !rawUrl.includes('/auth/register')
     ) {

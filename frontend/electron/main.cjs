@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell, ipcMain, clipboard } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, clipboard, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
@@ -100,6 +100,54 @@ ipcMain.handle('download-and-install-update', async (_event, downloadUrl) => {
       resolve({ ok: true, openedExternal: true });
     }
   });
+});
+
+function getSavedCredsPath() {
+  return path.join(app.getPath('userData'), 'saved-login.json');
+}
+
+ipcMain.handle('save-credentials', (_event, payload) => {
+  try {
+    const username = String(payload?.username || '').trim();
+    const password = String(payload?.password || '');
+    if (!username || !password || !safeStorage.isEncryptionAvailable()) {
+      return { ok: false };
+    }
+    const encrypted = safeStorage.encryptString(JSON.stringify({ username, password })).toString('base64');
+    fs.writeFileSync(getSavedCredsPath(), JSON.stringify({ encrypted }), 'utf8');
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+});
+
+ipcMain.handle('load-credentials', () => {
+  try {
+    const filePath = getSavedCredsPath();
+    if (!fs.existsSync(filePath) || !safeStorage.isEncryptionAvailable()) {
+      return null;
+    }
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!raw?.encrypted) return null;
+    const decrypted = safeStorage.decryptString(Buffer.from(raw.encrypted, 'base64'));
+    const parsed = JSON.parse(decrypted);
+    if (parsed?.username && parsed?.password) {
+      return { username: String(parsed.username), password: String(parsed.password) };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+});
+
+ipcMain.handle('clear-credentials', () => {
+  try {
+    const filePath = getSavedCredsPath();
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
 });
 
 app.whenReady().then(() => {

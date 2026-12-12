@@ -284,6 +284,8 @@ export const Login: React.FC = () => {
   const { login } = useAuth();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberCreds, setRememberCreds] = useState<boolean>(() => localStorage.getItem('remember_login_enabled') !== 'false');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -361,6 +363,45 @@ export const Login: React.FC = () => {
     }
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    if (!rememberCreds) return;
+    const desktopBridge = (window as any)?.tallyDesktop;
+    if (desktopBridge?.loadSavedCredentials) {
+      desktopBridge.loadSavedCredentials()
+        .then((creds: { username?: string; password?: string } | null) => {
+          if (!active || !creds) return;
+          if (creds.username) setUsername((prev) => prev || creds.username || '');
+          if (creds.password) setPassword((prev) => prev || creds.password || '');
+        })
+        .catch(() => {});
+    } else {
+      const savedUser = localStorage.getItem('saved_login_username') || '';
+      if (savedUser) setUsername((prev) => prev || savedUser);
+    }
+    return () => {
+      active = false;
+    };
+  }, [rememberCreds]);
+
+  const persistLoginPref = async (uName: string, pwd: string) => {
+    try {
+      localStorage.setItem('remember_login_enabled', rememberCreds ? 'true' : 'false');
+      const desktopBridge = (window as any)?.tallyDesktop;
+      if (rememberCreds) {
+        localStorage.setItem('saved_login_username', uName);
+        if (desktopBridge?.saveCredentials) {
+          await desktopBridge.saveCredentials(uName, pwd);
+        }
+      } else {
+        localStorage.removeItem('saved_login_username');
+        if (desktopBridge?.clearSavedCredentials) {
+          await desktopBridge.clearSavedCredentials();
+        }
+      }
+    } catch {}
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -391,6 +432,7 @@ export const Login: React.FC = () => {
       localStorage.setItem('access_token', accessTok);
       localStorage.setItem('token', accessTok);
       await saveOfflineCredentials(username, password, accessTok, data.user);
+      await persistLoginPref(username, password);
       login(accessTok, data.user);
     } catch (err: any) {
       if (isNetworkFailure(err)) {
@@ -398,6 +440,7 @@ export const Login: React.FC = () => {
         if (offlineAuth) {
           localStorage.setItem('access_token', offlineAuth.token);
           localStorage.setItem('token', offlineAuth.token);
+          await persistLoginPref(username, password);
           login(offlineAuth.token, offlineAuth.user);
           return;
         }
@@ -493,6 +536,8 @@ export const Login: React.FC = () => {
             </label>
             <input
               type="text"
+              name="username"
+              autoComplete="username"
               required
               value={username}
               onChange={(e) => setUsername(e.target.value)}
@@ -514,15 +559,45 @@ export const Login: React.FC = () => {
                 Forgot Password?
               </button>
             </div>
-            <input
-              type="password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••••••"
-              style={{ width: '100%', padding: '10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', background: '#f8fafc', boxSizing: 'border-box', outline: 'none' }}
-            />
+            <div style={{ position: 'relative' }}>
+              <input
+                type={showPassword ? 'text' : 'password'}
+                name="password"
+                autoComplete="current-password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••••••"
+                style={{ width: '100%', padding: '10px 44px 10px 12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', background: '#f8fafc', boxSizing: 'border-box', outline: 'none' }}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#64748b', fontSize: '11.5px', fontWeight: 700, cursor: 'pointer', padding: '2px 4px' }}
+              >
+                {showPassword ? 'Hide' : 'Show'}
+              </button>
+            </div>
           </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: '#475569', cursor: 'pointer', userSelect: 'none' }}>
+            <input
+              type="checkbox"
+              checked={rememberCreds}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setRememberCreds(checked);
+                localStorage.setItem('remember_login_enabled', checked ? 'true' : 'false');
+                if (!checked) {
+                  localStorage.removeItem('saved_login_username');
+                  const desktopBridge = (window as any)?.tallyDesktop;
+                  if (desktopBridge?.clearSavedCredentials) void desktopBridge.clearSavedCredentials();
+                }
+              }}
+              style={{ width: '15px', height: '15px', cursor: 'pointer' }}
+            />
+            <span>Remember username &amp; password on this PC</span>
+          </label>
 
           <button
             type="submit"
