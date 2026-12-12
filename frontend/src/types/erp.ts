@@ -57,7 +57,11 @@ export interface GLEntryRow {
   division_name?: string;
   net_amount?: number;
   tax_amount?: number;
+  tax_label?: string;
   gross_amount?: number;
+  deduction_amount?: number;
+  deduction_details?: string;
+  payment_status?: string;
 }
 
 export interface VoucherNavigationRequest {

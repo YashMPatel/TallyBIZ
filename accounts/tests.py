@@ -393,3 +393,330 @@ class SalaryRequestGLTests(TestCase):
         ).count(), 4)
         salary_entry.refresh_from_db()
         self.assertTrue(salary_entry.is_cancelled)
+
+    def test_per_worker_salary_payout_keeps_partial_approved_until_all_workers_paid(self):
+        self.request.status = 'APPROVED'
+        self.request.amount = '125.00'
+        self.request.line_items = [
+            {
+                'worker_name': 'Sudhanshu Dev',
+                'gross_amount': '100.00',
+                'pf': '5.00',
+                'pt': '2.00',
+                'esi': '3.00',
+                'advance_deduction': '10.00',
+                'other_deductions': '5.00',
+                'amount': '75.00',
+                'payout_mode': 'UPI',
+                'account_details': 'employee@bank',
+            },
+            {
+                'worker_name': 'Naishadh Vanand',
+                'gross_amount': '60.00',
+                'pf': '6.00',
+                'pt': '4.00',
+                'esi': '0.00',
+                'advance_deduction': '0.00',
+                'other_deductions': '0.00',
+                'amount': '50.00',
+                'payout_mode': 'CASH',
+                'account_details': 'cash',
+            },
+        ]
+        self.request.save(update_fields=['status', 'amount', 'line_items'])
+
+        bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=self.unit,
+            account_name='Trading Bank',
+            opening_balance='200.00',
+        )
+        GLEntry.objects.create(
+            company=self.company,
+            unit=self.unit,
+            posting_date='2026-11-30',
+            account='Unit Petty Cash',
+            voucher_type='Bank Cash Withdrawal',
+            voucher_no='CWD-0001',
+            debit='100.00',
+            credit='0.00',
+        )
+
+        user = get_user_model().objects.create_user(
+            username='partial-salary-payer',
+            password='test-password',
+        )
+        user.profile.company = self.company
+        user.profile.role = 'ADMIN'
+        user.profile.is_approved = True
+        user.profile.save()
+
+        req1 = APIRequestFactory().post(
+            f'/api/accounts/requests/{self.request.id}/resolve/?company_id={self.company.id}',
+            {'action': 'PAY_SALARY', 'bank_account_id': bank.id, 'worker_indices': [0]},
+            format='json',
+        )
+        force_authenticate(req1, user=user)
+        res1 = DepartmentRequestResolveAPIView.as_view()(req1, pk=self.request.id)
+
+        self.assertEqual(res1.status_code, 200)
+        self.request.refresh_from_db()
+        self.assertEqual(self.request.status, 'APPROVED')
+        self.assertTrue(self.request.line_items[0]['is_paid'])
+        self.assertFalse(self.request.line_items[1].get('is_paid', False))
+
+        # Check GL API enrichment for Sudhanshu Dev (PAID + PF/PT/ESI breakdown)
+        gl_req = APIRequestFactory().get(
+            '/api/accounts/general-ledger/',
+            {'company_id': self.company.id, 'party': 'Sudhanshu Dev'},
+        )
+        force_authenticate(gl_req, user=user)
+        gl_res = GeneralLedgerAPIView.as_view()(gl_req)
+        self.assertEqual(gl_res.status_code, 200)
+        sheet_row = next(r for r in gl_res.data if r['voucher_type'] == 'Salary Sheet' and r['account'] == 'Salaries Payable')
+        self.assertEqual(sheet_row['payment_status'], 'PAID')
+        self.assertEqual(sheet_row['gross_amount'], 100.0)
+        self.assertEqual(sheet_row['tax_amount'], 2.0)
+        self.assertEqual(sheet_row['deduction_amount'], 23.0)
+        self.assertIn('PF', sheet_row['deduction_details'])
+
+        # Pay remaining worker (#1 via Cash)
+        req2 = APIRequestFactory().post(
+            f'/api/accounts/requests/{self.request.id}/resolve/?company_id={self.company.id}',
+            {'action': 'PAY_SALARY', 'worker_indices': [1]},
+            format='json',
+        )
+        force_authenticate(req2, user=user)
+        res2 = DepartmentRequestResolveAPIView.as_view()(req2, pk=self.request.id)
+
+        self.assertEqual(res2.status_code, 200)
+        self.request.refresh_from_db()
+        self.assertEqual(self.request.status, 'COMPLETED_PAID')
+        self.assertTrue(self.request.line_items[1]['is_paid'])
+
+    def test_general_ledger_enriches_sales_invoice_payment_status_and_breakdown(self):
+        from selling.models import SalesInvoice, Customer
+        from .models import PaymentEntry
+
+        cust = Customer.objects.create(company=self.company, customer_name='Acme Buyer')
+        inv = SalesInvoice.objects.create(
+            company=self.company,
+            unit=self.unit,
+            customer=cust,
+            invoice_number='INV-0101',
+            customer_name='Acme Buyer',
+            posting_date='2026-12-01',
+            net_total=Decimal('1000.00'),
+            tax_amount=Decimal('180.00'),
+            grand_total=Decimal('1180.00'),
+            status='Approved',
+        )
+        GLEntry.objects.create(
+            company=self.company,
+            unit=self.unit,
+            posting_date='2026-12-01',
+            account='Debtors',
+            party_type='Customer',
+            party='Acme Buyer',
+            voucher_type='Sales Invoice',
+            voucher_no='INV-0101',
+            debit='1180.00',
+            credit='0.00',
+        )
+        user = get_user_model().objects.create_user(
+            username='gl-invoice-viewer',
+            password='test-password',
+        )
+        user.profile.company = self.company
+        user.profile.is_approved = True
+        user.profile.save()
+
+        req_unpaid = APIRequestFactory().get(
+            '/api/accounts/general-ledger/',
+            {'company_id': self.company.id, 'party': 'Acme Buyer'},
+        )
+        force_authenticate(req_unpaid, user=user)
+        res_unpaid = GeneralLedgerAPIView.as_view()(req_unpaid)
+        self.assertEqual(res_unpaid.status_code, 200)
+        self.assertEqual(res_unpaid.data[0]['payment_status'], 'UNPAID')
+        self.assertEqual(res_unpaid.data[0]['gross_amount'], 1000.0)
+        self.assertEqual(res_unpaid.data[0]['tax_amount'], 180.0)
+
+        PaymentEntry.objects.create(
+            company=self.company,
+            unit=self.unit,
+            voucher_no='PAY-0101',
+            posting_date='2026-12-02',
+            payment_type='Receive',
+            party_type='Customer',
+            party_name='Acme Buyer',
+            mode_of_payment='Bank',
+            paid_amount=Decimal('1180.00'),
+            reference_no='INV-0101',
+        )
+        req_paid = APIRequestFactory().get(
+            '/api/accounts/general-ledger/',
+            {'company_id': self.company.id, 'party': 'Acme Buyer'},
+        )
+        force_authenticate(req_paid, user=user)
+        res_paid = GeneralLedgerAPIView.as_view()(req_paid)
+        self.assertEqual(res_paid.status_code, 200)
+        self.assertEqual(res_paid.data[0]['payment_status'], 'PAID')
+
+    def test_lumpsum_fund_request_visible_to_leadership_and_records_accounts_actor(self):
+        from .unit_ops_views import DepartmentRequestListCreateAPIView
+
+        head_office = BusinessUnit.objects.get(company=self.company, unit_type='HO')
+        ho_bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=head_office,
+            account_name='HO Main Bank',
+            opening_balance='1000000.00',
+        )
+        unit_bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=self.unit,
+            account_name='Trading Unit Bank',
+        )
+        fund_req = DepartmentRequest.objects.create(
+            company=self.company,
+            from_unit=self.unit,
+            to_unit=head_office,
+            request_no='REQ-0099',
+            posting_date='2026-12-12',
+            request_type='PETTY_TOPUP',
+            title='Lumpsum Unit Fund Request — 1 Month',
+            amount=Decimal('500000.00'),
+            status='OPEN',
+            requested_by='Trading Staff',
+        )
+
+        # GM assigned to a unit should still see company-wide fund notifications via scope=notifications
+        gm_user = get_user_model().objects.create_user(
+            username='gm-viewer',
+            first_name='Ramesh',
+            last_name='Patel',
+            password='test-password',
+        )
+        gm_user.profile.company = self.company
+        gm_user.profile.role = 'GM'
+        gm_user.profile.assigned_unit = head_office
+        gm_user.profile.is_approved = True
+        gm_user.profile.save()
+
+        notif_req = APIRequestFactory().get(
+            '/api/accounts/requests/',
+            {'company_id': self.company.id, 'scope': 'notifications', 'unit_id': self.unit.id},
+        )
+        force_authenticate(notif_req, user=gm_user)
+        notif_res = DepartmentRequestListCreateAPIView.as_view()(notif_req)
+        self.assertEqual(notif_res.status_code, 200)
+        self.assertTrue(any(r['request_no'] == 'REQ-0099' for r in notif_res.data))
+
+        # Accounts Dept user completes transfer to Unit Bank
+        acc_user = get_user_model().objects.create_user(
+            username='accounts-officer',
+            first_name='Kiran',
+            last_name='Shah',
+            password='test-password',
+        )
+        acc_user.profile.company = self.company
+        acc_user.profile.role = 'ACCOUNTANT'
+        acc_user.profile.is_approved = True
+        acc_user.profile.save()
+
+        pay_req = APIRequestFactory().post(
+            f'/api/accounts/requests/{fund_req.id}/resolve/?company_id={self.company.id}',
+            {
+                'action': 'PAY_AND_POST',
+                'payment_mode': 'FUND_UNIT_BANK',
+                'bank_account_id': ho_bank.id,
+                'target_unit_bank_id': unit_bank.id,
+            },
+            format='json',
+        )
+        force_authenticate(pay_req, user=acc_user)
+        pay_res = DepartmentRequestResolveAPIView.as_view()(pay_req, pk=fund_req.id)
+
+        self.assertEqual(pay_res.status_code, 200)
+        fund_req.refresh_from_db()
+        self.assertEqual(fund_req.status, 'COMPLETED_PAID')
+        self.assertEqual(fund_req.resolved_by, 'Kiran Shah')
+        self.assertTrue(GLEntry.objects.filter(
+            company=self.company,
+            unit=self.unit,
+            account=unit_bank.ledger_name,
+            voucher_type='Unit Bank Funding',
+            voucher_no='REQ-0099',
+            debit=Decimal('500000.00'),
+            is_cancelled=False,
+        ).exists())
+
+    def test_bank_cash_withdrawal_ignores_cancelled_gl_and_uses_opening_balance_once(self):
+        from .unit_ops_views import UnitPettyCashAPIView
+        from .capital_banking_views import BankAccountListCreateAPIView
+
+        unit_bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=self.unit,
+            account_name='KOTAK Sales & Pur',
+            opening_balance='0.00',
+        )
+        # Active funding of 5,00,000 + legacy cancelled credit of 5,00,000
+        GLEntry.objects.create(
+            company=self.company,
+            unit=self.unit,
+            posting_date='2026-12-12',
+            account=unit_bank.ledger_name,
+            voucher_type='Unit Bank Funding',
+            voucher_no='REQ-0099',
+            debit=Decimal('500000.00'),
+            credit=Decimal('0.00'),
+            is_cancelled=False,
+        )
+        GLEntry.objects.create(
+            company=self.company,
+            unit=self.unit,
+            posting_date='2026-12-01',
+            account=unit_bank.ledger_name,
+            voucher_type='Salary Payout',
+            voucher_no='REQ-0001',
+            debit=Decimal('0.00'),
+            credit=Decimal('500000.00'),
+            is_cancelled=True,
+        )
+
+        user = get_user_model().objects.create_user(
+            username='cash-withdrawer',
+            password='test-password',
+        )
+        user.profile.company = self.company
+        user.profile.role = 'ADMIN'
+        user.profile.is_approved = True
+        user.profile.save()
+
+        wd_req = APIRequestFactory().post(
+            f'/api/accounts/petty-cash/?company_id={self.company.id}',
+            {
+                'unit_id': self.unit.id,
+                'txn_type': 'BANK_WITHDRAWAL',
+                'bank_account_id': unit_bank.id,
+                'posting_date': '2026-12-12',
+                'amount': '100000.00',
+                'description': 'Cash withdrawn for salary & worker advances',
+            },
+            format='json',
+        )
+        force_authenticate(wd_req, user=user)
+        wd_res = UnitPettyCashAPIView.as_view()(wd_req)
+        self.assertEqual(wd_res.status_code, 201)
+
+        # Verify available_balance is 4,00,000.00 (not 0 and not double-counted)
+        list_req = APIRequestFactory().get(
+            f'/api/accounts/bank-accounts/?company_id={self.company.id}',
+        )
+        force_authenticate(list_req, user=user)
+        list_res = BankAccountListCreateAPIView.as_view()(list_req)
+        self.assertEqual(list_res.status_code, 200)
+        kotak = next(b for b in list_res.data if b['id'] == unit_bank.id)
+        self.assertEqual(kotak['available_balance'], 400000.0)

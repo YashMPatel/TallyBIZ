@@ -14,7 +14,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from accounts.models import Company as AccountsCompany, UserProfile
-from .models import GLEntry, PaymentEntry, JournalEntry, JournalEntryLine, PaymentInvoiceAllocation, BusinessUnit
+from .models import GLEntry, PaymentEntry, JournalEntry, JournalEntryLine, PaymentInvoiceAllocation, BusinessUnit, DepartmentRequest
 from .serializers import PaymentEntrySerializer, JournalEntrySerializer
 
 from selling.models import SalesInvoice, CreditNote
@@ -609,6 +609,83 @@ class GeneralLedgerAPIView(APIView):
 
         entries = list(entries.order_by('posting_date', 'id'))
 
+        # Prefetch document breakdowns and settlement statuses in bulk for single-line GL reporting.
+        sales_by_no = {}
+        purch_by_no = {}
+        cn_by_no = {}
+        dn_by_no = {}
+        salary_line_by_key = {}
+        salary_paid_keys = set()
+        alloc_paid_sales = {}
+        alloc_paid_purch = {}
+        pay_by_ref = {}
+
+        if company:
+            for inv in SalesInvoice.objects.filter(company=company).prefetch_related('items'):
+                disc = sum((Decimal(str(it.discount_amount or 0)) for it in inv.items.all()), Decimal('0.00'))
+                sales_by_no[str(inv.invoice_number or '').strip().lower()] = {
+                    'id': inv.id,
+                    'net_total': Decimal(str(inv.net_total or 0)),
+                    'tax_amount': Decimal(str(inv.tax_amount or 0)),
+                    'grand_total': Decimal(str(inv.grand_total or 0)),
+                    'adjustment': Decimal(str(getattr(inv, 'adjustment', 0) or 0)),
+                    'discount_total': disc,
+                }
+            for bill in PurchaseInvoice.objects.filter(company=company).prefetch_related('items'):
+                disc = sum((Decimal(str(it.discount_amount or 0)) for it in bill.items.all()), Decimal('0.00'))
+                purch_by_no[str(bill.bill_number or '').strip().lower()] = {
+                    'id': bill.id,
+                    'net_total': Decimal(str(bill.net_total or 0)),
+                    'tax_amount': Decimal(str(bill.tax_amount or 0)),
+                    'grand_total': Decimal(str(bill.grand_total or 0)),
+                    'discount_total': disc,
+                }
+            for cn in CreditNote.objects.filter(company=company):
+                cn_by_no[str(cn.credit_note_number or '').strip().lower()] = {
+                    'net_total': Decimal(str(cn.net_total or 0)),
+                    'tax_amount': Decimal(str(cn.tax_amount or 0)),
+                    'grand_total': Decimal(str(cn.grand_total or 0)),
+                }
+            for dn in DebitNote.objects.filter(company=company):
+                dn_by_no[str(dn.debit_note_number or '').strip().lower()] = {
+                    'net_total': Decimal(str(dn.net_total or 0)),
+                    'tax_amount': Decimal(str(dn.tax_amount or 0)),
+                    'grand_total': Decimal(str(dn.grand_total or 0)),
+                }
+            for row in PaymentInvoiceAllocation.objects.filter(payment__company=company).values(
+                'invoice_type', 'invoice_id'
+            ).annotate(paid=Sum('allocated_amount')):
+                paid_val = Decimal(str(row['paid'] or 0))
+                if 'purchase' in str(row['invoice_type'] or '').lower():
+                    alloc_paid_purch[row['invoice_id']] = paid_val
+                else:
+                    alloc_paid_sales[row['invoice_id']] = paid_val
+            for p in PaymentEntry.objects.filter(company=company).values('reference_no', 'payment_type').annotate(paid=Sum('paid_amount')):
+                ref_k = str(p['reference_no'] or '').strip().lstrip('#').lower()
+                if ref_k:
+                    pay_by_ref[(p['payment_type'], ref_k)] = Decimal(str(p['paid'] or 0))
+            for req in DepartmentRequest.objects.filter(company=company, request_type='SALARY').exclude(status='REJECTED'):
+                req_no_k = str(req.request_no or '').strip().lower()
+                for li in (req.line_items or []):
+                    if not isinstance(li, dict):
+                        continue
+                    w_name = str(
+                        li.get('worker_name') or li.get('employee_name') or
+                        li.get('payee_name') or li.get('item_name') or li.get('name') or ''
+                    ).strip().lower()
+                    if not w_name:
+                        continue
+                    salary_line_by_key[(req_no_k, w_name)] = (req, li)
+                    if li.get('is_paid') or req.status in ('COMPLETED_PAID', 'CLOSED'):
+                        salary_paid_keys.add((req_no_k, w_name))
+            for vno, p_name in GLEntry.objects.filter(
+                company=company, voucher_type='Salary Payout', is_cancelled=False
+            ).values_list('voucher_no', 'party'):
+                v_k = str(vno or '').strip().lower()
+                p_k = str(p_name or '').strip().lower()
+                if v_k and p_k:
+                    salary_paid_keys.add((v_k, p_k))
+
         report = []
         running_balance = Decimal('0.00')
         is_filtered = bool(account and account != 'all')
@@ -633,6 +710,8 @@ class GeneralLedgerAPIView(APIView):
             if account_name in ('debtors', 'debtors (customer receivables)', 'creditors', 'creditors (supplier payables)'):
                 totals['gross_amount'] += amount
 
+        sym = getattr(company, 'currency_symbol', '₹') or '₹'
+
         for row in entries:
             net_change = row.debit - row.credit
             if is_filtered:
@@ -650,6 +729,116 @@ class GeneralLedgerAPIView(APIView):
                 'gross_amount': Decimal('0.00'),
             })
 
+            v_type_l = str(row.voucher_type or '').strip().lower()
+            v_no_clean = str(row.voucher_no or '').strip().lstrip('#').lower()
+            party_clean = str(row.party or '').strip().lower()
+            row_gross = totals['gross_amount']
+            row_net = totals['net_amount']
+            row_tax = totals['tax_amount']
+            row_tax_label = 'GST' if row_tax > 0 else ''
+            row_deduction = Decimal('0.00')
+            ded_parts = []
+            pay_status = 'POSTED'
+
+            if v_type_l == 'sales invoice' and v_no_clean in sales_by_no:
+                doc = sales_by_no[v_no_clean]
+                disc = doc['discount_total']
+                neg_adj = abs(doc['adjustment']) if doc['adjustment'] < 0 else Decimal('0.00')
+                row_gross = doc['net_total'] + disc
+                row_tax = doc['tax_amount']
+                row_tax_label = 'GST' if row_tax > 0 else ''
+                row_deduction = disc + neg_adj
+                row_net = doc['grand_total']
+                if disc > 0:
+                    ded_parts.append(f"Disc {sym}{disc:,.2f}")
+                if neg_adj > 0:
+                    ded_parts.append(f"Adj -{sym}{neg_adj:,.2f}")
+                paid_amt = max(
+                    alloc_paid_sales.get(doc['id'], Decimal('0.00')),
+                    pay_by_ref.get(('Receive', v_no_clean), Decimal('0.00')),
+                )
+                if doc['grand_total'] > 0:
+                    if paid_amt >= doc['grand_total'] - Decimal('0.01'):
+                        pay_status = 'PAID'
+                    elif paid_amt > Decimal('0.01'):
+                        pay_status = 'PARTIAL'
+                    else:
+                        pay_status = 'UNPAID'
+            elif v_type_l == 'purchase invoice' and v_no_clean in purch_by_no:
+                doc = purch_by_no[v_no_clean]
+                disc = doc['discount_total']
+                row_gross = doc['net_total'] + disc
+                row_tax = doc['tax_amount']
+                row_tax_label = 'GST' if row_tax > 0 else ''
+                row_deduction = disc
+                row_net = doc['grand_total']
+                if disc > 0:
+                    ded_parts.append(f"Disc {sym}{disc:,.2f}")
+                paid_amt = max(
+                    alloc_paid_purch.get(doc['id'], Decimal('0.00')),
+                    pay_by_ref.get(('Pay', v_no_clean), Decimal('0.00')),
+                )
+                if doc['grand_total'] > 0:
+                    if paid_amt >= doc['grand_total'] - Decimal('0.01'):
+                        pay_status = 'PAID'
+                    elif paid_amt > Decimal('0.01'):
+                        pay_status = 'PARTIAL'
+                    else:
+                        pay_status = 'UNPAID'
+            elif 'credit note' in v_type_l and v_no_clean in cn_by_no:
+                doc = cn_by_no[v_no_clean]
+                row_gross = doc['net_total']
+                row_tax = doc['tax_amount']
+                row_tax_label = 'GST' if row_tax > 0 else ''
+                row_net = doc['grand_total']
+                pay_status = 'CREDITED'
+            elif 'debit note' in v_type_l and v_no_clean in dn_by_no:
+                doc = dn_by_no[v_no_clean]
+                row_gross = doc['net_total']
+                row_tax = doc['tax_amount']
+                row_tax_label = 'GST' if row_tax > 0 else ''
+                row_net = doc['grand_total']
+                pay_status = 'DEBITED'
+            elif 'salary' in v_type_l:
+                if (v_no_clean, party_clean) in salary_line_by_key:
+                    _req, li = salary_line_by_key[(v_no_clean, party_clean)]
+                    pf = Decimal(str(li.get('pf') or li.get('pf_deduction') or 0)).quantize(Decimal('0.01'))
+                    pt = Decimal(str(li.get('pt') or li.get('pt_deduction') or 0)).quantize(Decimal('0.01'))
+                    esi = Decimal(str(li.get('esi') or li.get('esi_deduction') or 0)).quantize(Decimal('0.01'))
+                    adv = Decimal(str(li.get('advance_deduction') or 0)).quantize(Decimal('0.01'))
+                    oth = Decimal(str(li.get('other_deductions') or 0)).quantize(Decimal('0.01'))
+                    net_sal = Decimal(str(li.get('amount') or li.get('net_amount') or li.get('net_salary') or 0)).quantize(Decimal('0.01'))
+                    gross_sal = Decimal(str(li.get('gross_amount') or li.get('gross_salary') or 0)).quantize(Decimal('0.01'))
+                    if gross_sal <= 0:
+                        gross_sal = net_sal + pf + pt + esi + adv + oth
+                    d1_lbl = str(li.get('ded1_label') or 'PF')
+                    d2_lbl = str(li.get('ded2_label') or 'PT')
+                    d3_lbl = str(li.get('ded3_label') or 'ESI')
+                    row_gross = gross_sal
+                    row_tax = pt
+                    row_tax_label = d2_lbl if pt > 0 else ''
+                    row_deduction = pf + esi + adv + oth
+                    row_net = net_sal
+                    if pf > 0:
+                        ded_parts.append(f"{d1_lbl} {sym}{pf:,.2f}")
+                    if esi > 0:
+                        ded_parts.append(f"{d3_lbl} {sym}{esi:,.2f}")
+                    if adv > 0:
+                        ded_parts.append(f"Adv {sym}{adv:,.2f}")
+                    if oth > 0:
+                        ded_parts.append(f"Other {sym}{oth:,.2f}")
+                    pay_status = 'PAID' if (v_no_clean, party_clean) in salary_paid_keys else 'UNPAID'
+                elif v_type_l == 'salary payout':
+                    pay_status = 'PAID'
+            elif 'payment entry' in v_type_l or 'counter receipt' in v_type_l or 'cash received' in v_type_l:
+                amt = row.debit + row.credit
+                row_gross = amt
+                row_net = amt
+                pay_status = 'PAID'
+            else:
+                if row_gross <= 0:
+                    row_gross = row_net + row_tax if (row_net + row_tax) > 0 else (row.debit + row.credit)
+
             report.append({
                 'id': row.id,
                 'posting_date': row.posting_date,
@@ -663,9 +852,13 @@ class GeneralLedgerAPIView(APIView):
                 'unit_id': row.unit_id,
                 'unit_name': row.unit.name if getattr(row, 'unit', None) else 'Unassigned',
                 'division_name': row.unit.name if getattr(row, 'unit', None) else 'Unassigned',
-                'net_amount': float(totals['net_amount']),
-                'tax_amount': float(totals['tax_amount']),
-                'gross_amount': float(totals['gross_amount']),
+                'net_amount': float(row_net),
+                'tax_amount': float(row_tax),
+                'tax_label': row_tax_label,
+                'gross_amount': float(row_gross),
+                'deduction_amount': float(row_deduction),
+                'deduction_details': ' • '.join(ded_parts),
+                'payment_status': pay_status,
                 'debit': float(row.debit),
                 'credit': float(row.credit),
                 'balance': float(row_bal)

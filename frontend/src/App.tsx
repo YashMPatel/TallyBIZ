@@ -15,7 +15,7 @@ import { CustomersTab } from './components/tabs/CustomersTab';
 import { SuppliersTab } from './components/tabs/SuppliersTab';
 import { StockLedgerTab } from './components/tabs/StockLedgerTab';
 import { ProductionTab } from './components/tabs/ProductionTab';
-import { AccountsTab } from './components/tabs/AccountsTab';
+import { AccountsTab, type LedgerPrintPayload } from './components/tabs/AccountsTab';
 import { GSTTab } from './components/tabs/GSTTab';
 import { ReportsTab } from './components/tabs/ReportsTab';
 import { JournalEntryModal } from './components/JournalEntryModal';
@@ -68,6 +68,7 @@ function MainERPApp() {
   const [newUnitType, setNewUnitType] = useState('MANUFACTURING');
   const [activeUnitId, setActiveUnitId] = useState<string>(() => localStorage.getItem('active_unit_id') || 'all');
   const [liveNotifications, setLiveNotifications] = useState<any[]>([]);
+  const [completedNotifications, setCompletedNotifications] = useState<any[]>([]);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
   const [notifBankId, setNotifBankId] = useState<string>('');
   const [notifCustomAmounts, setNotifCustomAmounts] = useState<Record<number, string>>({});
@@ -79,15 +80,22 @@ function MainERPApp() {
       const tok = localStorage.getItem('access_token');
       const rStr = String((user as any)?.role || '');
       const hdrs: Record<string, string> = { ...(tok ? { Authorization: `Bearer ${tok}` } : {}), ...(rStr ? { 'X-User-Role': rStr } : {}) };
-      const res = await fetch(`${API_BASE}/accounts/requests/?company_id=${activeCompany.id}`, { headers: hdrs });
+      const res = await fetch(`${API_BASE}/accounts/requests/?company_id=${activeCompany.id}&scope=notifications`, { headers: hdrs });
       if (res.ok) {
         const rows = await res.json();
         const rUp = rStr.toUpperCase().replace(/\s+/g, '_');
-        const isAcc = rUp === 'ACCOUNTS';
-        const openOnly = (Array.isArray(rows) ? rows : []).filter((r: any) =>
-          isAcc ? r.status === 'APPROVED' : (r.status === 'OPEN' || r.status === 'APPROVED' || r.status === 'RECONFIRM_NEEDED')
+        const isAcc = rUp === 'ACCOUNTS' || rUp === 'ACCOUNTANT' || rUp === 'ACCOUNTS_&_TREASURY';
+        const nonSalary = (Array.isArray(rows) ? rows : []).filter(
+          (r: any) => String(r.request_type || '').toUpperCase() !== 'SALARY'
         );
+        const openOnly = nonSalary.filter((r: any) =>
+          isAcc
+            ? (r.status === 'APPROVED' || r.status === 'OPEN')
+            : (r.status === 'OPEN' || r.status === 'APPROVED' || r.status === 'RECONFIRM_NEEDED')
+        );
+        const completedOnly = nonSalary.filter((r: any) => r.status === 'COMPLETED_PAID').slice(0, 10);
         setLiveNotifications(openOnly);
+        setCompletedNotifications(completedOnly);
       }
     } catch {}
   }, [isAuthenticated, activeCompany?.id, user]);
@@ -175,26 +183,98 @@ function MainERPApp() {
     setReviewSaving(false);
   };
 
-  const handleQuickNotifPay = async (reqId: number, mode: 'BANK' | 'CASH' | 'FUND_UNIT_BANK') => {
+  const handleQuickNotifApprove = async (reqId: number) => {
     if (!activeCompany?.id) return;
     try {
-      const chosenBank = notifBankId || String(bankAccountsList[0]?.id || '');
+      const tok = localStorage.getItem('access_token');
+      const rStr = String((user as any)?.role || '');
+      const actorName = (user as any)?.first_name
+        ? `${(user as any).first_name} ${(user as any).last_name || ''}`.trim()
+        : ((user as any)?.username || 'Approver');
       const res = await fetch(`${API_BASE}/accounts/requests/${reqId}/resolve/?company_id=${activeCompany.id}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+          ...(rStr ? { 'X-User-Role': rStr } : {}),
+        },
         body: JSON.stringify({
-          action: 'CLOSE',
-          payment_mode: mode,
-          bank_account_id: chosenBank || undefined,
-          transfer_amount: notifCustomAmounts[reqId] ? Number(notifCustomAmounts[reqId]) : undefined,
-          resolved_by: user?.username || 'Head Office',
-          resolution_note: mode === 'FUND_UNIT_BANK' ? '' : `Paid via ${mode === 'CASH' ? 'Cash' : 'Bank Transfer'} from Notification Bell`,
+          action: 'APPROVE',
+          resolved_by: actorName,
         }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || 'Failed to approve request.');
+        return;
+      }
+      await fetchLiveNotifications();
+      setTimeout(() => { void loadData(activeCompany.id); }, 0);
+    } catch {}
+  };
+
+  const handleDismissCompletedNotif = async (reqId: number) => {
+    if (!activeCompany?.id) return;
+    try {
+      const tok = localStorage.getItem('access_token');
+      const rStr = String((user as any)?.role || '');
+      const res = await fetch(`${API_BASE}/accounts/requests/${reqId}/resolve/?company_id=${activeCompany.id}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+          ...(rStr ? { 'X-User-Role': rStr } : {}),
+        },
+        body: JSON.stringify({ action: 'ACCEPT_CLEAR' }),
       });
       if (res.ok) {
         await fetchLiveNotifications();
-        setTimeout(() => { void loadData(activeCompany.id); }, 0);
       }
+    } catch {}
+  };
+
+  const handleQuickNotifPay = async (reqId: number, mode: 'BANK' | 'CASH' | 'FUND_UNIT_BANK') => {
+    if (!activeCompany?.id) return;
+    try {
+      const tok = localStorage.getItem('access_token');
+      const rStr = String((user as any)?.role || '');
+      const actorName = (user as any)?.first_name
+        ? `${(user as any).first_name} ${(user as any).last_name || ''}`.trim()
+        : ((user as any)?.username || 'Accounts Dept');
+      const hoBanks = bankAccountsList.filter(
+        (bk: any) => !bk.unit_id || String(bk.unit_name || '').toLowerCase().includes('head office')
+      );
+      const chosenBank = notifBankId || String(hoBanks[0]?.id || bankAccountsList[0]?.id || '');
+      const notifObj = liveNotifications.find((item: any) => item.id === reqId);
+      const targetUnitBank = notifObj
+        ? bankAccountsList.find((bk: any) => String(bk.unit_id || '') === String(notifObj.from_unit_id || ''))
+        : undefined;
+      const res = await fetch(`${API_BASE}/accounts/requests/${reqId}/resolve/?company_id=${activeCompany.id}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+          ...(rStr ? { 'X-User-Role': rStr } : {}),
+        },
+        body: JSON.stringify({
+          action: 'PAY_AND_POST',
+          payment_mode: mode,
+          bank_account_id: chosenBank || undefined,
+          target_unit_bank_id: targetUnitBank?.id || undefined,
+          transfer_amount: notifCustomAmounts[reqId] ? Number(notifCustomAmounts[reqId]) : undefined,
+          resolved_by: actorName,
+          resolution_note: mode === 'FUND_UNIT_BANK'
+            ? `Transferred to Unit Bank by ${actorName}`
+            : `Paid via ${mode === 'CASH' ? 'Cash' : 'Bank Transfer'} by ${actorName}`,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || 'Transfer / payment failed.');
+        return;
+      }
+      await fetchLiveNotifications();
+      setTimeout(() => { void loadData(activeCompany.id); }, 0);
     } catch {}
   };
 
@@ -452,6 +532,7 @@ function MainERPApp() {
   const [selectedPurchaseForPrint, setSelectedPurchaseForPrint] = useState<PurchaseInvoice | null>(null);
   const [selectedPaymentForPrint, setSelectedPaymentForPrint] = useState<PaymentEntry | null>(null);
   const [showLedgerPrintModal, setShowLedgerPrintModal] = useState<boolean>(false);
+  const [ledgerPrintPayload, setLedgerPrintPayload] = useState<LedgerPrintPayload | null>(null);
 
   const [editingId, setEditingId] = useState<number | null>(null);
 
@@ -1404,6 +1485,7 @@ function MainERPApp() {
             {(() => {
               const uAny: any = user || {};
               const rUpper = String(uAny.role || '').trim().toUpperCase();
+              const rNorm = rUpper.replace(/\s+/g, '_');
               const isAdminOrHO = Boolean(
                 uAny.is_superuser ||
                 uAny.is_staff ||
@@ -1414,6 +1496,22 @@ function MainERPApp() {
                 rUpper.includes('HEADOFFICE') ||
                 businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO'
               );
+              const canSeeFundBell = Boolean(
+                isAdminOrHO ||
+                ['ADMIN', 'OWNER', 'SUPERADMIN', 'GM', 'CEO', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTANT', 'ACCOUNTS_&_TREASURY'].includes(rNorm)
+              );
+              const canApproveInBell = Boolean(
+                uAny.is_superuser || uAny.is_staff ||
+                ['ADMIN', 'OWNER', 'SUPERADMIN', 'GM', 'CEO', 'CA', 'MANAGER', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA'].includes(rNorm)
+              );
+              const canTransferInBell = Boolean(
+                uAny.is_superuser || uAny.is_staff ||
+                ['ADMIN', 'OWNER', 'SUPERADMIN', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTANT', 'ACCOUNTS_&_TREASURY'].includes(rNorm)
+              );
+              const hoSourceBanks = bankAccountsList.filter(
+                (bk: any) => !bk.unit_id || String(bk.unit_name || '').toLowerCase().includes('head office')
+              );
+              const bellBanks = hoSourceBanks.length > 0 ? hoSourceBanks : bankAccountsList;
               const assignedUnitObj = businessUnits.find((u: any) => String(u.id) === String(activeUnitId));
               return (
                 <>
@@ -1472,15 +1570,15 @@ function MainERPApp() {
               </div>
             )}
 
-            {activeCompany && isAdminOrHO && (
-              <div style={{ position: 'relative', display: isAdminOrHO && (activeUnitId === 'all' || businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO') ? 'block' : 'none' }}>
+            {activeCompany && canSeeFundBell && (
+              <div style={{ position: 'relative' }}>
                 <button
                   type="button"
                   onClick={() => {
                     setShowNotifDropdown((prev) => !prev);
                     void fetchLiveNotifications();
                   }}
-                  title="Live Division Salary & Expense Notifications"
+                  title="Division Lumpsum Fund & Expense Notifications"
                   style={{
                     position: 'relative',
                     display: 'flex',
@@ -1522,7 +1620,7 @@ function MainERPApp() {
                       position: 'absolute',
                       right: 0,
                       top: '44px',
-                      width: '370px',
+                      width: '390px',
                       maxWidth: '92vw',
                       background: '#fff',
                       borderRadius: '10px',
@@ -1534,7 +1632,7 @@ function MainERPApp() {
                   >
                     <div style={{ padding: '10px 14px', background: '#0f172a', color: '#fff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontSize: '12.5px', fontWeight: 700 }}>
-                        Division Alerts ({liveNotifications.length} Open)
+                        Division Fund &amp; Expense Alerts ({liveNotifications.length} Open)
                       </span>
                       <button
                         type="button"
@@ -1548,97 +1646,128 @@ function MainERPApp() {
                       </button>
                     </div>
 
-                    {bankAccountsList.length > 0 && (activeUnitId === 'all' || businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO') && (
+                    {bellBanks.length > 0 && canTransferInBell && (
                       <div style={{ padding: '7px 12px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px' }}>
-                        <span style={{ fontWeight: 700, color: '#475569' }}>Payout Bank:</span>
+                        <span style={{ fontWeight: 700, color: '#475569' }}>HO Source Bank:</span>
                         <select
-                          value={notifBankId || String(bankAccountsList[0]?.id || '')}
+                          value={notifBankId || String(bellBanks[0]?.id || '')}
                           onChange={(e) => setNotifBankId(e.target.value)}
                           style={{ flex: 1, padding: '3px 6px', borderRadius: '4px', border: '1px solid #cbd5e1', fontSize: '11px' }}
                         >
-                          {bankAccountsList.map((bk: any) => (
-                            <option key={bk.id} value={String(bk.id)}>{bk.account_name}</option>
+                          {bellBanks.map((bk: any) => (
+                            <option key={bk.id} value={String(bk.id)}>
+                              {bk.account_name} {bk.unit_name ? `[${bk.unit_name}]` : '[HO]'}
+                            </option>
                           ))}
                         </select>
                       </div>
                     )}
 
-                    <div style={{ maxHeight: '320px', overflowY: 'auto' }}>
-                      {liveNotifications.length === 0 ? (
+                    <div style={{ maxHeight: '360px', overflowY: 'auto' }}>
+                      {liveNotifications.length === 0 && completedNotifications.length === 0 ? (
                         <div style={{ padding: '20px', textAlign: 'center', color: '#64748b', fontSize: '12.5px' }}>
-                          No pending salary or expense alerts.
+                          No pending fund or expense alerts.
                         </div>
                       ) : (
-                        liveNotifications.map((n: any) => {
-                          const canPayHere =
-                            (activeUnitId === 'all' || businessUnits.find((u: any) => String(u.id) === String(activeUnitId))?.unit_type === 'HO') &&
-                            n.request_type !== 'MATERIAL_PURCHASE';
-                          return (
-                            <div key={n.id} style={{ padding: '10px 14px', borderBottom: '1px solid #f1f5f9', fontSize: '12px' }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, color: '#0f172a' }}>
-                                <span>{n.from_unit_name} • {n.request_type}</span>
-                                <span style={{ color: '#0284c7' }}>{currencySymbol}{Number(n.amount || 0).toFixed(2)}</span>
-                              </div>
-                              <div style={{ color: '#334155', margin: '3px 0' }}>{n.title}</div>
-                              {Array.isArray(n.line_items) && n.line_items.length > 0 && (
-                                <div style={{ fontSize: '11px', color: '#475569', background: '#f8fafc', padding: '4px 6px', borderRadius: '4px', marginTop: '4px' }}>
-                                  {n.line_items.length} item(s) • Bank/UPI: {currencySymbol}
-                                  {n.line_items.filter((x: any) => String(x.payout_mode || 'BANK').toUpperCase() !== 'CASH').reduce((s: number, x: any) => s + Number(x.amount || 0), 0).toFixed(2)}
-                                  {' | '}Cash: {currencySymbol}
-                                  {n.line_items.filter((x: any) => String(x.payout_mode || '').toUpperCase() === 'CASH').reduce((s: number, x: any) => s + Number(x.amount || 0), 0).toFixed(2)}
+                        <>
+                          {liveNotifications.map((n: any) => {
+                            const canPayHere = canTransferInBell && n.request_type !== 'MATERIAL_PURCHASE';
+                            const isOpenForApproval = n.status === 'OPEN' || n.status === 'RECONFIRM_NEEDED';
+                            return (
+                              <div key={n.id} style={{ padding: '10px 14px', borderBottom: '1px solid #f1f5f9', fontSize: '12px' }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, color: '#0f172a', gap: '6px' }}>
+                                  <span>{n.from_unit_name} • {n.request_type === 'PETTY_TOPUP' ? 'LUMPSUM FUND' : n.request_type}</span>
+                                  <span style={{ color: '#0284c7', whiteSpace: 'nowrap' }}>{currencySymbol}{Number(n.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                                 </div>
-                              )}
-                              <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '6px' }}>
-                                {Array.isArray(n.line_items) && n.line_items.length > 0 && (
+                                <div style={{ color: '#334155', margin: '3px 0' }}>{n.title}</div>
+                                <div style={{ fontSize: '10.5px', color: '#64748b' }}>
+                                  {n.request_no} • {n.posting_date} • Status: <strong>{n.status}</strong>
+                                  {n.approved_by_name ? ` • Approved by ${n.approved_by_name}` : ''}
+                                </div>
+                                <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '6px' }}>
+                                  {isOpenForApproval && canApproveInBell && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleQuickNotifApprove(n.id)}
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#2563eb', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 9px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                    >
+                                      <CheckCircle size={12} /> Approve
+                                    </button>
+                                  )}
+                                  {Array.isArray(n.line_items) && n.line_items.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openNotifReviewModal(n)}
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#fef3c7', color: '#92400e', border: '1px solid #f59e0b', borderRadius: '4px', padding: '4px 7px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                    >
+                                      Review / Edit
+                                    </button>
+                                  )}
+                                  {canPayHere && (
+                                    <>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', width: '100%', marginTop: '2px', marginBottom: '2px' }}>
+                                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#334155' }}>Transfer {currencySymbol}:</span>
+                                        <input
+                                          type="number"
+                                          step="0.01"
+                                          value={notifCustomAmounts[n.id] ?? String(n.amount || '')}
+                                          onChange={(e) => setNotifCustomAmounts((prev) => ({ ...prev, [n.id]: e.target.value }))}
+                                          style={{ width: '120px', padding: '3px 6px', borderRadius: '4px', border: '1px solid #94a3b8', fontSize: '11.5px', fontWeight: 700 }}
+                                          title="Edit transfer amount"
+                                        />
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleQuickNotifPay(n.id, 'FUND_UNIT_BANK')}
+                                        title="Transfer funds from HO Bank to this Division's allocated Bank Account"
+                                        style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 9px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                      >
+                                        Transfer to Unit Bank
+                                      </button>
+                                      {n.request_type !== 'PETTY_TOPUP' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleQuickNotifPay(n.id, 'CASH')}
+                                          style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                        >
+                                          Pay Cash
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {completedNotifications.length > 0 && (
+                            <div style={{ background: '#f0fdf4', borderTop: '1px solid #bbf7d0' }}>
+                              <div style={{ padding: '6px 14px', fontSize: '10.5px', fontWeight: 800, color: '#166534', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                                Recent Completed / Paid Transfers
+                              </div>
+                              {completedNotifications.map((c: any) => (
+                                <div key={`done_${c.id}`} style={{ padding: '8px 14px', borderTop: '1px solid #dcfce7', fontSize: '11.5px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                                  <div>
+                                    <div style={{ fontWeight: 700, color: '#14532d' }}>
+                                      <span style={{ background: '#16a34a', color: '#fff', padding: '1px 5px', borderRadius: '4px', fontSize: '9.5px', marginRight: '5px' }}>PAID</span>
+                                      {c.from_unit_name} • {c.request_no} ({currencySymbol}{Number(c.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                                    </div>
+                                    <div style={{ color: '#15803d', fontSize: '10.5px', marginTop: '2px' }}>
+                                      Completed by <strong>{c.resolved_by || 'Accounts Dept'}</strong>{c.resolved_at ? ` • ${c.resolved_at}` : ''}{c.payment_mode ? ` • ${c.payment_mode}` : ''}
+                                    </div>
+                                  </div>
                                   <button
                                     type="button"
-                                    onClick={() => openNotifReviewModal(n)}
-                                    style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#fef3c7', color: '#92400e', border: '1px solid #f59e0b', borderRadius: '4px', padding: '4px 7px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
+                                    onClick={() => void handleDismissCompletedNotif(c.id)}
+                                    title="Clear notification"
+                                    style={{ background: '#fff', color: '#15803d', border: '1px solid #86efac', borderRadius: '4px', padding: '2px 7px', fontSize: '10.5px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}
                                   >
-                                    Review / Edit
+                                    Clear
                                   </button>
-                                )}
-                                {canPayHere && (
-                                  <>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', width: '100%', marginBottom: '4px' }}>
-                                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#334155' }}>Transfer ₹:</span>
-                                      <input
-                                        type="number"
-                                        step="0.01"
-                                        value={notifCustomAmounts[n.id] ?? String(n.amount || '')}
-                                        onChange={(e) => setNotifCustomAmounts((prev) => ({ ...prev, [n.id]: e.target.value }))}
-                                        style={{ width: '110px', padding: '3px 6px', borderRadius: '4px', border: '1px solid #94a3b8', fontSize: '11.5px', fontWeight: 700 }}
-                                        title="Edit transfer amount (send extra buffer funds if needed)"
-                                      />
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleQuickNotifPay(n.id, 'FUND_UNIT_BANK')}
-                                      title="Transfer funds from HO Bank to this Division's allocated Bank Account"
-                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 9px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
-                                    >
-                                      Transfer to Unit Bank
-                                    </button>
-                                    <button
-                                      type="button"
-                                      style={{ display: 'none' }}
-                                      onClick={() => void handleQuickNotifPay(n.id, 'BANK')}
-                                    >
-                                      <CheckCircle size={12} /> Pay Bank
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleQuickNotifPay(n.id, 'CASH')}
-                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', background: '#0284c7', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
-                                    >
-                                      Pay Cash
-                                    </button>
-                                  </>
-                                )}
-                              </div>
+                                </div>
+                              ))}
                             </div>
-                          );
-                        })
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -2072,6 +2201,10 @@ function MainERPApp() {
               totalCredit={totalCredit}
               closingBalance={closingBalance}
               setShowLedgerPrintModal={setShowLedgerPrintModal}
+              onOpenLedgerPrint={(payload) => {
+                setLedgerPrintPayload(payload);
+                setShowLedgerPrintModal(true);
+              }}
               onNewJournalEntry={() => setShowJournalModal(true)}
               onNavigateToVoucher={onNavigateToVoucher}
             />
@@ -3076,14 +3209,22 @@ function MainERPApp() {
 
       {showLedgerPrintModal && (
         <LedgerPrintModal
-          entries={glEntries}
+          entries={ledgerPrintPayload?.entries || glEntries}
           accountFilter={glAccountFilter}
           partyFilter={glPartyFilter}
-          totalDebit={totalDebit}
-          totalCredit={totalCredit}
-          closingBalance={closingBalance}
+          totalDebit={ledgerPrintPayload?.totals?.debit ?? totalDebit}
+          totalCredit={ledgerPrintPayload?.totals?.credit ?? totalCredit}
+          closingBalance={ledgerPrintPayload?.totals?.closing ?? closingBalance}
           company={activeCompany}
-          onClose={() => setShowLedgerPrintModal(false)}
+          invoices={invoices}
+          purchases={purchases}
+          statementGroups={ledgerPrintPayload?.groups}
+          statementTotals={ledgerPrintPayload?.totals}
+          periodLabel={ledgerPrintPayload?.periodLabel}
+          onClose={() => {
+            setShowLedgerPrintModal(false);
+            setLedgerPrintPayload(null);
+          }}
         />
       )}
 

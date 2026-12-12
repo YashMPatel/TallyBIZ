@@ -222,8 +222,8 @@ export const BankAccountsTab: React.FC<BankAccountsTabProps> = ({ activeCompany,
 
               <div style={{ margin: '14px 0', padding: '10px', background: '#f8fafc', borderRadius: '8px' }}>
                 <div style={{ fontSize: '11px', color: '#64748b' }}>CURRENT STATEMENT BALANCE</div>
-                <div style={{ fontSize: '22px', fontWeight: 800, color: acc.current_balance >= 0 ? '#15803d' : '#dc2626' }}>
-                  {symbol} {Number(acc.current_balance).toFixed(2)}
+                <div style={{ fontSize: '22px', fontWeight: 800, color: Number(acc.available_balance ?? acc.current_balance) >= 0 ? '#15803d' : '#dc2626' }}>
+                  {symbol} {Number(acc.available_balance ?? acc.current_balance).toFixed(2)}
                 </div>
                 <div style={{ fontSize: '11px', color: '#475569', marginTop: '4px', display: 'flex', justifyContent: 'space-between' }}>
                   <span>Inflow (Dr): {symbol}{Number(acc.total_inflow).toFixed(2)}</span>

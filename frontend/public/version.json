@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0",
-  "releaseNotes": "Full-Screen Tally Gateway Menu, Party-Named PDFs & Offline Login",
-  "downloadUrl": "https://tallybiz.yantresh.com/downloads/TallyBIZ-ERP-Setup-1.1.0.exe"
+  "version": "1.1.1",
+  "releaseNotes": "Single-Line GL Breakdown & Print, Day/Month/Year/FY Filters, Per-Worker Salary Payout & Lumpsum Unit Fund Flow",
+  "downloadUrl": "https://tallybiz.yantresh.com/downloads/TallyBIZ-ERP-Setup-1.1.1.exe"
 }

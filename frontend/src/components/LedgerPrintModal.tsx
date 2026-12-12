@@ -1,6 +1,11 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { X, Printer } from 'lucide-react';
-import type { GLEntryRow } from '../types/erp';
+import type { GLEntryRow, PurchaseInvoice, SalesInvoice } from '../types/erp';
+import {
+  buildStatementVoucherGroups,
+  type StatementBuildResult,
+  type StatementVoucherGroup,
+} from '../utils/glHelpers';
 
 interface LedgerPrintModalProps {
   entries: GLEntryRow[];
@@ -10,6 +15,11 @@ interface LedgerPrintModalProps {
   totalCredit: number;
   closingBalance: number;
   company?: any;
+  invoices?: SalesInvoice[];
+  purchases?: PurchaseInvoice[];
+  statementGroups?: StatementVoucherGroup[];
+  statementTotals?: StatementBuildResult['totals'];
+  periodLabel?: string;
   onClose: () => void;
 }
 
@@ -21,6 +31,11 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
   totalCredit,
   closingBalance,
   company,
+  invoices = [],
+  purchases = [],
+  statementGroups,
+  statementTotals,
+  periodLabel = 'All Time',
   onClose,
 }) => {
   const partyLabel = partyFilter !== 'all' ? partyFilter : (accountFilter !== 'all' ? accountFilter : 'General_Ledger');
@@ -38,14 +53,42 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
     window.print();
   };
 
-  const sym = company?.symbol || company?.currency_symbol || (company?.currency === 'CAD' || company?.currency === 'USD' ? '$' : 'Rs.');
+  const sym = company?.symbol || company?.currency_symbol || (company?.currency === 'CAD' || company?.currency === 'USD' ? '$' : '₹');
 
-  const sortedEntries = [...entries].sort((a, b) => {
-    if (a.posting_date !== b.posting_date) {
-      return a.posting_date.localeCompare(b.posting_date);
+  const computed = useMemo(() => {
+    if (statementGroups && statementTotals) {
+      return {
+        groups: [...statementGroups].sort(
+          (a, b) => String(a.posting_date || '').localeCompare(String(b.posting_date || '')),
+        ),
+        totals: statementTotals,
+      };
     }
-    return a.id - b.id;
-  });
+    const built = buildStatementVoucherGroups(entries, invoices, purchases, sym, accountFilter);
+    return {
+      groups: [...built.groups].sort(
+        (a, b) => String(a.posting_date || '').localeCompare(String(b.posting_date || '')),
+      ),
+      totals: entries.length > 0
+        ? built.totals
+        : {
+            gross: 0,
+            tax: 0,
+            deduction: 0,
+            debit: totalDebit,
+            credit: totalCredit,
+            closing: closingBalance,
+          },
+    };
+  }, [statementGroups, statementTotals, entries, invoices, purchases, sym, accountFilter, totalDebit, totalCredit, closingBalance]);
+
+  const fmt = (n: number) => Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const dispDebit = computed.totals.debit;
+  const dispCredit = computed.totals.credit;
+  const dispClosing = computed.totals.closing;
+  const dispGross = computed.totals.gross;
+  const dispTax = computed.totals.tax;
+  const dispDed = computed.totals.deduction;
 
   return (
     <div
@@ -63,8 +106,8 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
     >
       <style>{`
         @page {
-          size: A4 portrait;
-          margin: 0;
+          size: A4 landscape;
+          margin: 8mm;
         }
         @media print {
           html, body {
@@ -86,7 +129,7 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
             top: 0 !important;
             width: 100% !important;
             margin: 0 !important;
-            padding: 15mm !important;
+            padding: 8mm !important;
             box-shadow: none !important;
             border: none !important;
             box-sizing: border-box !important;
@@ -101,8 +144,8 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
         style={{
           background: '#fff',
           borderRadius: '12px',
-          width: '880px',
-          maxWidth: '100%',
+          width: '1120px',
+          maxWidth: '98vw',
           boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
           display: 'flex',
           flexDirection: 'column',
@@ -116,12 +159,12 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            padding: '16px 24px',
+            padding: '14px 22px',
             borderBottom: '1px solid #e2e8f0',
           }}
         >
-          <span style={{ fontWeight: '600', color: '#334155', fontSize: '16px' }}>
-            Ledger Statement Preview - {partyLabel}
+          <span style={{ fontWeight: '700', color: '#0f172a', fontSize: '15px' }}>
+            Detailed Ledger Statement Preview — {partyLabel} ({periodLabel})
           </span>
           <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
             <button
@@ -165,7 +208,7 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
         <div
           id="printable-ledger-statement"
           style={{
-            padding: '30px 36px',
+            padding: '24px 28px',
             overflowY: 'auto',
             fontFamily: 'system-ui, -apple-system, sans-serif',
             color: '#0f172a',
@@ -174,12 +217,12 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
           }}
         >
           {/* Header */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #0284c7', paddingBottom: '16px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #0284c7', paddingBottom: '14px' }}>
             <div style={{ maxWidth: '60%' }}>
-              <h1 style={{ margin: '0 0 4px 0', fontSize: '22px', fontWeight: 'bold', color: '#0284c7' }}>
+              <h1 style={{ margin: '0 0 4px 0', fontSize: '21px', fontWeight: 'bold', color: '#0284c7' }}>
                 {company?.name || 'TallyBIZ Pvt Ltd'}
               </h1>
-              <p style={{ margin: 0, fontSize: '12px', color: '#475569', lineHeight: '1.4' }}>
+              <p style={{ margin: 0, fontSize: '11.5px', color: '#475569', lineHeight: '1.4' }}>
                 {company?.address || ''}<br />
                 {company?.gstin ? (
                   <>GSTIN / Tax ID: <strong>{company.gstin}</strong></>
@@ -188,103 +231,159 @@ export const LedgerPrintModal: React.FC<LedgerPrintModalProps> = ({
               </p>
             </div>
             <div style={{ textAlign: 'right' }}>
-              <span style={{ display: 'inline-block', background: '#e0f2fe', color: '#0369a1', padding: '4px 10px', borderRadius: '4px', fontWeight: 'bold', fontSize: '13px', letterSpacing: '0.05em', marginBottom: '6px' }}>
-                STATEMENT OF ACCOUNTS
+              <span style={{ display: 'inline-block', background: '#e0f2fe', color: '#0369a1', padding: '4px 10px', borderRadius: '4px', fontWeight: 'bold', fontSize: '12px', letterSpacing: '0.05em', marginBottom: '6px' }}>
+                DETAILED ACCOUNT LEDGER STATEMENT
               </span>
-              <p style={{ margin: 0, fontSize: '12px', color: '#334155', lineHeight: '1.4' }}>
+              <p style={{ margin: 0, fontSize: '11.5px', color: '#334155', lineHeight: '1.45' }}>
+                <strong>Period:</strong> {periodLabel}<br />
                 <strong>Generated On:</strong> {new Date().toISOString().split('T')[0]}<br />
-                <strong>Ledger:</strong> {accountFilter === 'all' ? 'Consolidated Ledger' : accountFilter}
+                <strong>Ledger:</strong> {accountFilter === 'all' ? 'Personal / Consolidated Ledger' : accountFilter}
               </p>
             </div>
           </div>
 
-          {/* Party Banner */}
-          <div style={{ margin: '18px 0', padding: '12px 16px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          {/* Party & Totals Summary Strip */}
+          <div style={{ margin: '14px 0', padding: '10px 14px', background: '#f8fafc', borderRadius: '6px', border: '1px solid #e2e8f0', display: 'grid', gridTemplateColumns: '1.5fr repeat(5, 1fr)', gap: '10px', alignItems: 'center' }}>
             <div>
-              <span style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#64748b', fontWeight: 'bold' }}>
-                Account / Party Name
+              <span style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.04em', color: '#64748b', fontWeight: 'bold' }}>
+                Account / Party
               </span>
-              <h3 style={{ margin: '2px 0 0 0', fontSize: '17px', color: '#0f172a' }}>
-                {partyFilter !== 'all' ? partyFilter : 'All Transacting Parties'}
-              </h3>
+              <div style={{ fontSize: '15px', fontWeight: '800', color: '#0f172a', marginTop: '2px' }}>
+                {partyFilter !== 'all' ? partyFilter : (accountFilter !== 'all' ? accountFilter : 'All Transacting Parties')}
+              </div>
             </div>
             <div style={{ textAlign: 'right' }}>
-              <span style={{ fontSize: '11px', textTransform: 'uppercase', color: '#64748b', fontWeight: 'bold' }}>
-                Closing Outstanding Balance
+              <span style={{ fontSize: '10px', textTransform: 'uppercase', color: '#64748b', fontWeight: 'bold' }}>Gross / Base</span>
+              <div style={{ fontSize: '13px', fontWeight: '700', color: '#0f172a' }}>{sym} {fmt(dispGross)}</div>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <span style={{ fontSize: '10px', textTransform: 'uppercase', color: '#0369a1', fontWeight: 'bold' }}>Total Tax</span>
+              <div style={{ fontSize: '13px', fontWeight: '700', color: '#0369a1' }}>{sym} {fmt(dispTax)}</div>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <span style={{ fontSize: '10px', textTransform: 'uppercase', color: '#b45309', fontWeight: 'bold' }}>Other Cuts</span>
+              <div style={{ fontSize: '13px', fontWeight: '700', color: '#b45309' }}>{sym} {fmt(dispDed)}</div>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <span style={{ fontSize: '10px', textTransform: 'uppercase', color: '#15803d', fontWeight: 'bold' }}>Dr / Cr</span>
+              <div style={{ fontSize: '11.5px', fontWeight: '700', color: '#15803d' }}>+{sym}{fmt(dispDebit)}</div>
+              <div style={{ fontSize: '11.5px', fontWeight: '700', color: '#dc2626' }}>-{sym}{fmt(dispCredit)}</div>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <span style={{ fontSize: '10px', textTransform: 'uppercase', color: '#64748b', fontWeight: 'bold' }}>
+                Closing Balance
               </span>
-              <div style={{ fontSize: '16px', fontWeight: 'bold', color: closingBalance >= 0 ? '#0f172a' : '#b91c1c' }}>
-                {sym} {Math.abs(closingBalance).toFixed(2)} {closingBalance >= 0 ? 'Dr' : 'Cr'}
+              <div style={{ fontSize: '14px', fontWeight: '800', color: dispClosing >= 0 ? '#15803d' : '#b91c1c' }}>
+                {sym} {fmt(dispClosing)} {dispClosing >= 0 ? 'Dr' : 'Cr'}
               </div>
             </div>
           </div>
 
-          {/* Transactions Ledger Table */}
-          <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '20px', fontSize: '12px', tableLayout: 'auto' }}>
+          {/* Detailed Transactions Ledger Table */}
+          <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '18px', fontSize: '11px', tableLayout: 'auto' }}>
             <thead>
-              <tr style={{ background: '#f1f5f9', borderBottom: '2px solid #cbd5e1' }}>
-                <th style={{ padding: '8px 10px', textAlign: 'left', width: '80px' }}>Date</th>
-                <th style={{ padding: '8px 10px', textAlign: 'left' }}>Voucher Ref</th>
-                <th style={{ padding: '8px 10px', textAlign: 'left' }}>Account / Narration</th>
-                <th style={{ padding: '8px 10px', textAlign: 'right', width: '95px' }}>Debit ({sym})</th>
-                <th style={{ padding: '8px 10px', textAlign: 'right', width: '95px' }}>Credit ({sym})</th>
-                <th style={{ padding: '8px 10px', textAlign: 'right', width: '115px' }}>Balance ({sym})</th>
+              <tr style={{ background: '#f1f5f9', borderBottom: '2px solid #cbd5e1', color: '#334155' }}>
+                <th style={{ padding: '7px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Date</th>
+                <th style={{ padding: '7px 6px', textAlign: 'left', whiteSpace: 'nowrap' }}>Voucher</th>
+                <th style={{ padding: '7px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>Status</th>
+                <th style={{ padding: '7px 6px', textAlign: 'left' }}>Particulars</th>
+                <th style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Gross/Base ({sym})</th>
+                <th style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Tax ({sym})</th>
+                <th style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Other Cut ({sym})</th>
+                <th style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Debit (+)</th>
+                <th style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Credit (-)</th>
+                <th style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>Balance</th>
               </tr>
             </thead>
             <tbody>
-              {sortedEntries && sortedEntries.length > 0 ? (
-                sortedEntries.map((row, idx) => {
-                  const bal = Number(row.balance);
-                  return (
-                    <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                      <td style={{ padding: '8px 10px' }}>{row.posting_date}</td>
-                      <td style={{ padding: '8px 10px' }}>
-                        <strong>{row.voucher_type}</strong>
-                        <div style={{ fontSize: '11px', color: '#64748b' }}>#{row.voucher_no}</div>
-                      </td>
-                      <td style={{ padding: '8px 10px' }}>
-                        <strong>{row.account}</strong>
-                        {row.party && <div style={{ fontSize: '11px', color: '#64748b' }}>Party: {row.party}</div>}
-                      </td>
-                      <td style={{ padding: '8px 10px', textAlign: 'right', color: '#0369a1', fontWeight: Number(row.debit) > 0 ? '600' : 'normal' }}>
-                        {Number(row.debit) > 0 ? Number(row.debit).toFixed(2) : '-'}
-                      </td>
-                      <td style={{ padding: '8px 10px', textAlign: 'right', color: '#15803d', fontWeight: Number(row.credit) > 0 ? '600' : 'normal' }}>
-                        {Number(row.credit) > 0 ? Number(row.credit).toFixed(2) : '-'}
-                      </td>
-                      <td style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 'bold' }}>
-                        {Math.abs(bal).toFixed(2)} {bal >= 0 ? 'Dr' : 'Cr'}
-                      </td>
-                    </tr>
-                  );
-                })
+              {computed.groups.length > 0 ? (
+                computed.groups.map((grp, idx) => (
+                  <tr key={grp.vKey || idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                    <td style={{ padding: '7px 6px', whiteSpace: 'nowrap' }}>{grp.posting_date}</td>
+                    <td style={{ padding: '7px 6px', whiteSpace: 'nowrap' }}>
+                      <strong>{grp.voucher_type}</strong> #{String(grp.voucher_no || '').replace(/^#/, '')}
+                    </td>
+                    <td style={{ padding: '7px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                      <span style={{
+                        padding: '2px 6px',
+                        borderRadius: '4px',
+                        fontSize: '9.5px',
+                        fontWeight: '800',
+                        background: grp.paymentStatus === 'PAID' ? '#dcfce7' : grp.paymentStatus === 'UNPAID' ? '#fee2e2' : grp.paymentStatus === 'PARTIAL' ? '#fef3c7' : '#f1f5f9',
+                        color: grp.paymentStatus === 'PAID' ? '#15803d' : grp.paymentStatus === 'UNPAID' ? '#b91c1c' : grp.paymentStatus === 'PARTIAL' ? '#b45309' : '#475569',
+                      }}>
+                        {grp.paymentStatus || 'POSTED'}
+                      </span>
+                    </td>
+                    <td style={{ padding: '7px 6px' }}>
+                      <div style={{ fontWeight: '600', color: '#0f172a' }}>{grp.summaryText}</div>
+                      {grp.party && grp.party !== '-' && (
+                        <div style={{ fontSize: '10px', color: '#64748b' }}>
+                          Party: {grp.party}{grp.unitLabel ? ` • Unit: ${grp.unitLabel}` : ''}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: '600' }}>
+                      {grp.grossAmt > 0 ? fmt(grp.grossAmt) : '-'}
+                    </td>
+                    <td style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1', fontWeight: '600' }}>
+                      {grp.taxAmt > 0 ? (
+                        <>
+                          <div>{fmt(grp.taxAmt)}</div>
+                          {grp.taxLabel && <div style={{ fontSize: '9.5px', color: '#64748b' }}>{grp.taxLabel}</div>}
+                        </>
+                      ) : '-'}
+                    </td>
+                    <td style={{ padding: '7px 6px', textAlign: 'right', color: '#b45309', fontWeight: '600' }}>
+                      {grp.deductionAmt > 0 ? (
+                        <>
+                          <div style={{ whiteSpace: 'nowrap' }}>{fmt(grp.deductionAmt)}</div>
+                          {grp.deductionDetails && <div style={{ fontSize: '9.5px', color: '#64748b' }}>{grp.deductionDetails}</div>}
+                        </>
+                      ) : '-'}
+                    </td>
+                    <td style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: '#15803d', fontWeight: grp.primaryDr > 0 ? '700' : 'normal' }}>
+                      {grp.primaryDr > 0 ? fmt(grp.primaryDr) : '-'}
+                    </td>
+                    <td style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: '#dc2626', fontWeight: grp.primaryCr > 0 ? '700' : 'normal' }}>
+                      {grp.primaryCr > 0 ? fmt(grp.primaryCr) : '-'}
+                    </td>
+                    <td style={{ padding: '7px 6px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: '700', color: grp.closingBal >= 0 ? '#15803d' : '#b91c1c' }}>
+                      {fmt(grp.closingBal)} {grp.closingBal >= 0 ? 'Dr' : 'Cr'}
+                    </td>
+                  </tr>
+                ))
               ) : (
                 <tr>
-                  <td colSpan={6} style={{ padding: '14px', textAlign: 'center', color: '#64748b' }}>
+                  <td colSpan={10} style={{ padding: '14px', textAlign: 'center', color: '#64748b' }}>
                     No ledger transactions found for this period.
                   </td>
                 </tr>
               )}
             </tbody>
             <tfoot>
-              <tr style={{ background: '#f8fafc', borderTop: '2px solid #cbd5e1', fontWeight: 'bold' }}>
-                <td colSpan={3} style={{ padding: '10px', textAlign: 'right' }}>Total Movements:</td>
-                <td style={{ padding: '10px', textAlign: 'right', color: '#0369a1' }}>{sym} {totalDebit.toFixed(2)}</td>
-                <td style={{ padding: '10px', textAlign: 'right', color: '#15803d' }}>{sym} {totalCredit.toFixed(2)}</td>
-                <td style={{ padding: '10px', textAlign: 'right', color: closingBalance >= 0 ? '#0f172a' : '#b91c1c' }}>
-                  {sym} {Math.abs(closingBalance).toFixed(2)} {closingBalance >= 0 ? 'Dr' : 'Cr'}
+              <tr style={{ background: '#f8fafc', borderTop: '2px solid #94a3b8', fontWeight: '800', fontSize: '11.5px' }}>
+                <td colSpan={4} style={{ padding: '9px 6px', textAlign: 'right' }}>GRAND TOTAL ({computed.groups.length} Vouchers):</td>
+                <td style={{ padding: '9px 6px', textAlign: 'right', whiteSpace: 'nowrap' }}>{sym} {fmt(dispGross)}</td>
+                <td style={{ padding: '9px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1' }}>{sym} {fmt(dispTax)}</td>
+                <td style={{ padding: '9px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: '#b45309' }}>{sym} {fmt(dispDed)}</td>
+                <td style={{ padding: '9px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: '#15803d' }}>+{sym} {fmt(dispDebit)}</td>
+                <td style={{ padding: '9px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: '#dc2626' }}>-{sym} {fmt(dispCredit)}</td>
+                <td style={{ padding: '9px 6px', textAlign: 'right', whiteSpace: 'nowrap', color: dispClosing >= 0 ? '#15803d' : '#b91c1c' }}>
+                  {sym} {fmt(dispClosing)} {dispClosing >= 0 ? 'Dr' : 'Cr'}
                 </td>
               </tr>
             </tfoot>
           </table>
 
           {/* Footer Signature Box */}
-          <div style={{ marginTop: '40px', paddingTop: '16px', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', fontSize: '11px', color: '#64748b' }}>
+          <div style={{ marginTop: '32px', paddingTop: '14px', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', fontSize: '11px', color: '#64748b' }}>
             <div>
               <p style={{ margin: '0 0 2px 0', fontWeight: 'bold', color: '#334155' }}>Confirmation Note:</p>
-              Please verify all entries against your records. Report any discrepancies within 7 days.
+              Please verify all entries, tax, and deduction breakdowns against your records. Report any discrepancies within 7 days.
             </div>
             <div style={{ textAlign: 'center' }}>
-              <p style={{ margin: '0 0 32px 0', fontWeight: 'bold', color: '#334155' }}>For, {company?.name || 'Authorised Signatory'}</p>
+              <p style={{ margin: '0 0 28px 0', fontWeight: 'bold', color: '#334155' }}>For, {company?.name || 'Authorised Signatory'}</p>
               <span style={{ borderTop: '1px dashed #94a3b8', paddingTop: '4px', display: 'inline-block', width: '160px' }}>
                 Authorised Signatory
               </span>

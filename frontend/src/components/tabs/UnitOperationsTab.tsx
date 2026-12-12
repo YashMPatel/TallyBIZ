@@ -462,7 +462,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
             ? `Salary Sheet ${data.request_no} paid directly from Division Bank & ready to print slips!`
             : isEdit
             ? `Salary Sheet ${data.request_no || editingSalaryReqNo} updated & saved!`
-            : `Salary Request ${data.request_no} sent to Head Office with live notification!`
+            : `Salary Sheet ${data.request_no} saved & ready for approval / Unit payout!`
         );
         await loadAll();
         if (onRefreshGlobal) onRefreshGlobal();
@@ -493,16 +493,16 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     await submitSalarySheet(false);
   };
 
-  const openExpenseModal = () => {
+  const openExpenseModal = (presetTopUp = false) => {
     setErr('');
     setMsg('');
-    setExpCategory(EXPENSE_CATEGORIES[0]);
-    setExpMode('COUNTER_RECEIPT');
-    setExpPaymentMode('CASH');
+    setExpCategory(presetTopUp ? 'Petty Cash Credit Top-Up Request' : EXPENSE_CATEGORIES[0]);
+    setExpMode(presetTopUp ? 'HO_REQUEST' : 'COUNTER_RECEIPT');
+    setExpPaymentMode(presetTopUp ? 'ONLINE' : 'CASH');
     setExpUnitId(getDefaultUnitId());
     setExpPayee('');
     setExpAmount('');
-    setExpNotes('');
+    setExpNotes(presetTopUp ? 'Monthly lumpsum fund for Unit Petty Cash & operations' : '');
     setShowExpenseModal(true);
   };
 
@@ -556,7 +556,9 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
         const reqPayload = {
           from_unit_id: targetU,
           request_type: isTopUp ? 'PETTY_TOPUP' : 'EXPENSE',
-          title: isTopUp ? 'Petty Cash Credit Top-Up Request' : `${expCategory}${expPayee ? ` - ${expPayee}` : ''}`,
+          title: isTopUp
+            ? (expNotes.trim() ? `Lumpsum Unit Fund Request — ${expNotes.trim()}` : 'Monthly Lumpsum Unit Fund / Petty Cash Request')
+            : `${expCategory}${expPayee ? ` - ${expPayee}` : ''}`,
           details: expNotes,
           line_items: expPayee ? [{ worker_name: expPayee, payout_mode: expPaymentMode === 'CASH' ? 'CASH' : 'BANK', amount: Number(expAmount || 0) }] : [],
           amount: Number(expAmount || 0),
@@ -719,7 +721,8 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     action: 'APPROVE' | 'RECONFIRM' | 'PAY_AND_POST' | 'PAY_SALARY' | 'ACCEPT_CLEAR' | 'REJECT',
     overrideMode?: 'FUND_UNIT_BANK' | 'BANK' | 'CASH',
     customNote?: string,
-    selectedBankId?: string
+    selectedBankId?: string,
+    workerIndices?: number[]
   ) => {
     setErr('');
     try {
@@ -730,9 +733,14 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
       const requestRow = requests.find((row: any) => row.id === reqId);
       if (action === 'PAY_SALARY' && requestRow) {
         const lineItems = Array.isArray(requestRow.line_items) ? requestRow.line_items : [];
-        const cashTotal = lineItems.reduce((total: number, item: any) =>
+        const targetItems = lineItems.filter((item: any, idx: number) => {
+          if (item?.is_paid) return false;
+          if (workerIndices && workerIndices.length > 0 && !workerIndices.includes(idx)) return false;
+          return true;
+        });
+        const cashTotal = targetItems.reduce((total: number, item: any) =>
           total + (String(item.payout_mode || 'BANK').toUpperCase() === 'CASH' ? Number(item.amount || 0) : 0), 0);
-        const bankTotal = lineItems.reduce((total: number, item: any) =>
+        const bankTotal = targetItems.reduce((total: number, item: any) =>
           total + (String(item.payout_mode || 'BANK').toUpperCase() !== 'CASH' ? Number(item.amount || 0) : 0), 0);
         if (cashTotal > 0) {
           const unitCash = pettyData.unit_balances.find((balance: any) =>
@@ -753,7 +761,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
             setErr('Select an active Unit Bank account for this division.');
             return;
           }
-          const availableBank = Number(payoutBank.opening_balance || 0) + Number(payoutBank.current_balance || 0);
+          const availableBank = Number(payoutBank.available_balance ?? (Number(payoutBank.opening_balance || 0) + Number(payoutBank.current_balance || 0)));
           if (availableBank < bankTotal) {
             setErr('Insufficient balance in selected Unit Bank account.');
             return;
@@ -775,6 +783,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
           payment_mode: finalMode,
           bank_account_id: selectedBankId || modeCfg.bankId || undefined,
           target_unit_bank_id: targetUnitBank?.id,
+          worker_indices: workerIndices && workerIndices.length > 0 ? workerIndices : undefined,
           resolved_by: user?.first_name ? `${user.first_name} ${user.last_name || ''}`.trim() : (user?.username || 'Authorized User'),
           resolution_note: customNote !== undefined ? customNote : (action === 'REJECT' ? 'Rejected' : ''),
         }),
@@ -863,10 +872,18 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
           </button>
           <button
             type="button"
-            onClick={openExpenseModal}
+            onClick={() => openExpenseModal(false)}
             style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#dc2626', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '13px' }}
           >
             <ArrowDownCircle size={15} /> + Expense / Advance
+          </button>
+          <button
+            type="button"
+            onClick={() => openExpenseModal(true)}
+            style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#7c3aed', color: '#fff', border: 'none', padding: '9px 14px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '13px' }}
+            title="Request lumpsum monthly funds (e.g. ₹5,00,000) from Head Office to your Unit Bank"
+          >
+            <Send size={15} /> + Request Lumpsum Fund
           </button>
           <button
             type="button"
@@ -903,22 +920,41 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
         </div>
       )}
 
-      {/* Division Cash Balance Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '14px', marginBottom: '20px' }}>
+      {/* Division Cash & Unit Bank Balance Cards */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '14px', marginBottom: '20px' }}>
         {visibleBalances.map((b) => (
-          <div key={b.unit_id} style={{ background: '#fff', padding: '16px', borderRadius: '10px', border: '1px solid #e2e8f0', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
+          <div key={b.unit_id} style={{ background: '#fff', padding: '16px', borderRadius: '10px', border: '1px solid #e2e8f0', borderLeft: '4px solid #d97706', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: '12px', fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>{b.name}</span>
-              <Wallet size={16} color="#0284c7" />
+              <span style={{ fontSize: '12px', fontWeight: 700, color: '#475569', textTransform: 'uppercase' }}>{b.name} — Cash Counter</span>
+              <Wallet size={16} color="#d97706" />
             </div>
-            <h2 style={{ margin: '8px 0', fontSize: '22px', color: Number(b.credit_balance) >= 0 ? '#15803d' : '#dc2626' }}>
-              {symbol} {Number(b.credit_balance || 0).toFixed(2)}
+            <h2 style={{ margin: '8px 0', fontSize: '22px', color: Number(b.available_cash_balance ?? b.credit_balance) >= 0 ? '#15803d' : '#dc2626' }}>
+              {symbol} {Number(b.available_cash_balance ?? b.credit_balance ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
             </h2>
-            <div style={{ fontSize: '12.5px', color: '#64748b' }}>
-              Cash In (+): {symbol}{Number(b.total_allocated || 0).toFixed(0)} &nbsp;|&nbsp; Settled (-): {symbol}{Number(b.total_spent || 0).toFixed(0)}
+            <div style={{ fontSize: '12px', color: '#64748b' }}>
+              Cash In (+): {symbol}{Number(b.total_credited ?? b.total_allocated ?? 0).toFixed(0)} &nbsp;|&nbsp; Spent (-): {symbol}{Number(b.total_spent || 0).toFixed(0)}
             </div>
           </div>
         ))}
+        {visibleBanks.map((bk: any) => {
+          const bankAvail = Number(bk.available_balance ?? (Number(bk.opening_balance || 0) + Number(bk.current_balance || 0)));
+          return (
+            <div key={`bk_${bk.id}`} style={{ background: '#fff', padding: '16px', borderRadius: '10px', border: '1px solid #e2e8f0', borderLeft: '4px solid #0284c7', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700, color: '#0369a1', textTransform: 'uppercase' }}>
+                  {bk.account_name} {bk.unit_name ? `(${bk.unit_name})` : '(HO)'}
+                </span>
+                <Landmark size={16} color="#0284c7" />
+              </div>
+              <h2 style={{ margin: '8px 0', fontSize: '22px', color: bankAvail >= 0 ? '#0369a1' : '#dc2626' }}>
+                {symbol} {bankAvail.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </h2>
+              <div style={{ fontSize: '12px', color: '#64748b' }}>
+                Unit Bank Balance {bk.account_number ? `• A/c ••••${String(bk.account_number).slice(-4)}` : ''}
+              </div>
+            </div>
+          );
+        })}
       </div>
 
       {/* Salary, Advance & Expense Requests Hub */}
@@ -988,6 +1024,27 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               const cashSum = hasWorkerRows
                 ? r.line_items.filter((x: any) => String(x.payout_mode || '').toUpperCase() === 'CASH').reduce((s: number, x: any) => s + Number(x.amount || 0), 0)
                 : 0;
+              const unpaidItems = hasWorkerRows
+                ? r.line_items.filter((x: any) => !x.is_paid && r.status !== 'COMPLETED_PAID' && r.status !== 'CLOSED')
+                : [];
+              const unpaidBankSum = unpaidItems
+                .filter((x: any) => String(x.payout_mode || 'BANK').toUpperCase() !== 'CASH')
+                .reduce((s: number, x: any) => s + Number(x.amount || 0), 0);
+              const unpaidCashSum = unpaidItems
+                .filter((x: any) => String(x.payout_mode || '').toUpperCase() === 'CASH')
+                .reduce((s: number, x: any) => s + Number(x.amount || 0), 0);
+              const paidCount = hasWorkerRows
+                ? r.line_items.filter((x: any) => Boolean(x.is_paid) || r.status === 'COMPLETED_PAID' || r.status === 'CLOSED').length
+                : 0;
+              const unitCashCard = pettyData.unit_balances.find((b: any) => String(b.unit_id) === String(r.from_unit_id));
+              const unitAvailCash = Number(unitCashCard?.available_cash_balance ?? unitCashCard?.credit_balance ?? 0);
+              const activeSalaryBankObj = salaryBanks.find((bk: any) => String(bk.id) === String(selectedSalaryBankId));
+              const unitAvailBank = activeSalaryBankObj
+                ? Number(activeSalaryBankObj.available_balance ?? (Number(activeSalaryBankObj.opening_balance || 0) + Number(activeSalaryBankObj.current_balance || 0)))
+                : 0;
+              const roleUpper = String(user?.role || '').trim().toUpperCase().replace(/\s+/g, '_');
+              const canApproveReq = isHOorAll || ['ADMIN', 'OWNER', 'SUPERADMIN', 'GM', 'CEO', 'CA', 'MANAGER', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA'].includes(roleUpper);
+              const canOperatePayout = isHOorAll || ['ADMIN', 'OWNER', 'SUPERADMIN', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTANT', 'ACCOUNTS_&_TREASURY'].includes(roleUpper);
 
               return (
                 <div key={r.id} style={{ border: '1px solid #cbd5e1', borderRadius: '8px', padding: '14px', background: r.status === 'OPEN' ? '#fffbeb' : '#f8fafc' }}>
@@ -998,10 +1055,18 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                         <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 7px', borderRadius: '4px', background: '#e0e7ff', color: '#3730a3' }}>{r.from_unit_name}</span>
                         <span style={{
                           fontSize: '11px', fontWeight: 700, padding: '2px 8px', borderRadius: '4px',
-                          background: r.status === 'OPEN' ? '#fef3c7' : r.status === 'APPROVED' ? '#dbeafe' : r.status === 'RECONFIRM_NEEDED' ? '#fee2e2' : r.status === 'COMPLETED_PAID' ? '#bbf7d0' : r.status === 'CLOSED' ? '#dcfce7' : '#fee2e2',
+                          background: r.status === 'OPEN' ? '#fef3c7' : r.status === 'APPROVED' ? (paidCount > 0 ? '#e0f2fe' : '#dbeafe') : r.status === 'RECONFIRM_NEEDED' ? '#fee2e2' : r.status === 'COMPLETED_PAID' ? '#bbf7d0' : r.status === 'CLOSED' ? '#dcfce7' : '#fee2e2',
                           color: r.status === 'OPEN' ? '#92400e' : r.status === 'APPROVED' ? '#1e40af' : r.status === 'RECONFIRM_NEEDED' ? '#b91c1c' : r.status === 'COMPLETED_PAID' ? '#14532d' : r.status === 'CLOSED' ? '#166534' : '#991b1b'
                         }}>
-                          {r.status === 'OPEN' ? `PENDING APPROVAL (${r.current_approver_role || 'EXEC'})` : r.status === 'APPROVED' ? 'READY FOR ACCOUNTS' : r.status === 'RECONFIRM_NEEDED' ? 'RE-CONFIRM QUERY' : r.status === 'COMPLETED_PAID' ? 'PAID & GL POSTED' : r.status}
+                          {r.status === 'OPEN'
+                            ? `PENDING APPROVAL (${r.current_approver_role || 'EXEC'})`
+                            : r.status === 'APPROVED'
+                            ? (paidCount > 0 ? `PARTIAL PAID (${paidCount}/${r.line_items.length})` : 'READY FOR PAYMENT (UNPAID IN GL)')
+                            : r.status === 'RECONFIRM_NEEDED'
+                            ? 'RE-CONFIRM QUERY'
+                            : r.status === 'COMPLETED_PAID'
+                            ? 'PAID & GL POSTED'
+                            : r.status}
                         </span>
                         {r.approved_by_name && (
                           <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 7px', borderRadius: '4px', background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0' }}>
@@ -1070,7 +1135,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                           </button>
                         )}
                         {/* STEP 2: Executive / Manager / GM / CEO / CA / Owner Approval */}
-                        {isHOorAll && (r.status === 'OPEN' || r.status === 'RECONFIRM_NEEDED') && (
+                        {canApproveReq && (r.status === 'OPEN' || r.status === 'RECONFIRM_NEEDED') && (
                           <>
                             <button
                               type="button"
@@ -1090,28 +1155,32 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                         )}
 
                         {/* STEP 3-5: Accounts Department Payment & Auto-GL Posting + Re-Confirm Query */}
-                        {isHOorAll && r.status === 'APPROVED' && (
+                        {canOperatePayout && r.status === 'APPROVED' && (
                           <>
                             {r.request_type === 'SALARY' ? (
                               <>
-                                <select
-                                  value={selectedHeadOfficeBankId}
-                                  onChange={(e) => setResolveModes({ ...resolveModes, [r.id]: { ...curMode, bankId: e.target.value } })}
-                                  aria-label="Head Office source bank"
-                                  style={{ padding: '5px 7px', borderRadius: '5px', border: '1px solid #cbd5e1', fontSize: '12.5px' }}
-                                >
-                                  {headOfficeBanks.map((bk: any) => (
-                                    <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
-                                  ))}
-                                </select>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK', undefined, selectedHeadOfficeBankId)}
-                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#4f46e5', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
-                                >
-                                  <Landmark size={13} /> Fund Unit Bank Only
-                                </button>
-                                {r.line_items.some((item: any) => String(item.payout_mode || 'BANK').toUpperCase() !== 'CASH') && (
+                                {isHOorAll && (
+                                  <>
+                                    <select
+                                      value={selectedHeadOfficeBankId}
+                                      onChange={(e) => setResolveModes({ ...resolveModes, [r.id]: { ...curMode, bankId: e.target.value } })}
+                                      aria-label="Head Office source bank"
+                                      style={{ padding: '5px 7px', borderRadius: '5px', border: '1px solid #cbd5e1', fontSize: '12.5px' }}
+                                    >
+                                      {headOfficeBanks.map((bk: any) => (
+                                        <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK', undefined, selectedHeadOfficeBankId)}
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#4f46e5', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                                    >
+                                      <Landmark size={13} /> Fund Unit Bank Only
+                                    </button>
+                                  </>
+                                )}
+                                {unpaidItems.some((item: any) => String(item.payout_mode || 'BANK').toUpperCase() !== 'CASH') && (
                                   <select
                                     value={selectedSalaryBankId}
                                     onChange={(e) => setResolveModes({
@@ -1126,35 +1195,37 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                                     ))}
                                   </select>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => void handleResolveRequest(r.id, 'PAY_SALARY', undefined, undefined, selectedSalaryBankId)}
-                                  style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#16a34a', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
-                                >
-                                  <CheckCircle size={13} /> Pay
-                                </button>
+                                {unpaidItems.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleResolveRequest(r.id, 'PAY_SALARY', undefined, undefined, selectedSalaryBankId)}
+                                    style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#16a34a', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
+                                  >
+                                    <CheckCircle size={13} /> {paidCount > 0 ? `Pay All Remaining (${unpaidItems.length})` : 'Pay All'}
+                                  </button>
+                                )}
                               </>
                             ) : (
                               <>
                                 <select
-                                  value={curMode.bankId}
+                                  value={selectedHeadOfficeBankId || curMode.bankId}
                                   onChange={(e) => setResolveModes({ ...resolveModes, [r.id]: { ...curMode, bankId: e.target.value } })}
                                   style={{ padding: '5px 7px', borderRadius: '5px', border: '1px solid #cbd5e1', fontSize: '12.5px' }}
                                 >
-                                  {banks.map((bk: any) => (
+                                  {(headOfficeBanks.length > 0 ? headOfficeBanks : banks).map((bk: any) => (
                                     <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
                                   ))}
                                 </select>
                                 <button
                                   type="button"
-                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK')}
+                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK', undefined, selectedHeadOfficeBankId || curMode.bankId)}
                                   style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#4f46e5', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
                                 >
-                                  <Landmark size={13} /> Fund Unit Bank &amp; Post GL
+                                  <Landmark size={13} /> Transfer to Unit Bank &amp; Post GL
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'BANK')}
+                                  onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'BANK', undefined, curMode.bankId)}
                                   style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', background: '#16a34a', color: '#fff', border: 'none', padding: '6px 10px', borderRadius: '6px', cursor: 'pointer', fontWeight: 700, fontSize: '12px' }}
                                 >
                                   <CheckCircle size={13} /> Complete Bank &amp; Post GL
@@ -1195,17 +1266,62 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                     </div>
                   </div>
 
+                  {r.request_type === 'SALARY' && r.status === 'APPROVED' && unpaidItems.length > 0 && (
+                    <div style={{ marginTop: '10px', padding: '10px 12px', borderRadius: '8px', background: '#f8fafc', border: '1px solid #cbd5e1', display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'center' }}>
+                        {unpaidCashSum > 0 && (
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '4px 9px', borderRadius: '6px', background: unitAvailCash >= unpaidCashSum ? '#f0fdf4' : '#fef2f2', border: `1px solid ${unitAvailCash >= unpaidCashSum ? '#86efac' : '#fca5a5'}`, color: unitAvailCash >= unpaidCashSum ? '#15803d' : '#b91c1c', fontWeight: 700 }}>
+                            <span>Cash Check: Counter {symbol}{unitAvailCash.toFixed(2)} / Needed {symbol}{unpaidCashSum.toFixed(2)}</span>
+                            <span>{unitAvailCash >= unpaidCashSum ? '✓ Cash OK' : `⚠ Short ${symbol}${(unpaidCashSum - unitAvailCash).toFixed(2)}`}</span>
+                          </div>
+                        )}
+                        {unpaidBankSum > 0 && (
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '4px 9px', borderRadius: '6px', background: unitAvailBank >= unpaidBankSum ? '#f0fdf4' : '#fef2f2', border: `1px solid ${unitAvailBank >= unpaidBankSum ? '#86efac' : '#fca5a5'}`, color: unitAvailBank >= unpaidBankSum ? '#15803d' : '#b91c1c', fontWeight: 700 }}>
+                            <span>Unit Bank Check: {activeSalaryBankObj ? activeSalaryBankObj.account_name : 'No Unit Bank'} {symbol}{unitAvailBank.toFixed(2)} / Needed {symbol}{unpaidBankSum.toFixed(2)}</span>
+                            <span>{unitAvailBank >= unpaidBankSum ? '✓ Bank OK' : `⚠ Short ${symbol}${(unpaidBankSum - unitAvailBank).toFixed(2)}`}</span>
+                          </div>
+                        )}
+                      </div>
+                      {unpaidCashSum > 0 && unitAvailCash < unpaidCashSum && (
+                        <button
+                          type="button"
+                          onClick={openCashBankModal}
+                          style={{ background: '#d97706', color: '#fff', border: 'none', padding: '5px 10px', borderRadius: '6px', fontWeight: 700, fontSize: '11.5px', cursor: 'pointer' }}
+                        >
+                          + Withdraw Cash from Unit Bank
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {hasWorkerRows && (
                     <div style={{ background: '#fff', padding: '8px 12px', borderRadius: '6px', border: '1px solid #e2e8f0', fontSize: '12px', marginTop: '8px' }}>
                       {r.line_items.map((li: any, idx: number) => {
                         const pMode = String(li.payout_mode || 'BANK').toUpperCase();
+                        const isLinePaid = Boolean(li.is_paid) || r.status === 'COMPLETED_PAID' || r.status === 'CLOSED';
+                        const lineAmt = Number(li.amount || 0);
+                        const canPayThisLine = r.request_type === 'SALARY' && r.status === 'APPROVED' && !isLinePaid && canOperatePayout && lineAmt > 0;
+                        const rowHasFunds = pMode === 'CASH' ? unitAvailCash >= lineAmt : unitAvailBank >= lineAmt;
                         return (
-                          <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '4px 0', borderBottom: idx < r.line_items.length - 1 ? '1px dashed #e2e8f0' : 'none' }}>
+                          <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '5px 0', borderBottom: idx < r.line_items.length - 1 ? '1px dashed #e2e8f0' : 'none', flexWrap: 'wrap' }}>
                             <span>
                               <strong>{li.worker_name || li.item_name}</strong>
                               <span style={{ marginLeft: '6px', padding: '1px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700, background: pMode === 'CASH' ? '#fef3c7' : pMode === 'UPI' ? '#f3e8ff' : '#e0f2fe', color: pMode === 'CASH' ? '#b45309' : pMode === 'UPI' ? '#7c3aed' : '#0369a1' }}>
                                 {pMode}{li.account_details ? ` • ${li.account_details}` : ''}
                               </span>
+                              {r.request_type === 'SALARY' && (
+                                <span style={{
+                                  marginLeft: '6px',
+                                  padding: '1px 6px',
+                                  borderRadius: '4px',
+                                  fontSize: '10px',
+                                  fontWeight: 800,
+                                  background: isLinePaid ? '#dcfce7' : '#fee2e2',
+                                  color: isLinePaid ? '#15803d' : '#b91c1c',
+                                }}>
+                                  {isLinePaid ? `PAID${li.paid_date ? ` (${li.paid_date})` : ''}` : 'UNPAID'}
+                                </span>
+                              )}
                               {' — '}
                               {li.salary_type === 'HOURLY'
                                 ? `${li.working_days || 0} hrs x ${symbol}${Number(li.daily_rate || 0).toFixed(2)}`
@@ -1216,16 +1332,39 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                                 ? ` | Gross ${symbol}${Number(li.gross_amount || li.amount || 0).toFixed(2)}${Number(li.vacation_pay || 0) > 0 ? ` (incl. Vac ${symbol}${Number(li.vacation_pay).toFixed(2)})` : ''} | Ded. ${li.ded1_label || 'PF'} ${symbol}${Number(li.pf || 0).toFixed(2)}, ${li.ded2_label || 'PT'} ${symbol}${Number(li.pt || 0).toFixed(2)}, ${li.ded3_label || 'ESI'} ${symbol}${Number(li.esi || 0).toFixed(2)}${Number(li.advance_deduction || 0) > 0 ? `, Adv. Deduct ${symbol}${Number(li.advance_deduction).toFixed(2)}` : ''}${Number(li.other_deductions || 0) > 0 ? `, Other ${symbol}${Number(li.other_deductions).toFixed(2)}` : ''}`
                                 : ''}
                             </span>
-                            <strong style={{ whiteSpace: 'nowrap' }}>Net {symbol} {Number(li.amount || 0).toFixed(2)}</strong>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', whiteSpace: 'nowrap' }}>
+                              <strong>Net {symbol} {lineAmt.toFixed(2)}</strong>
+                              {canPayThisLine && (
+                                <button
+                                  type="button"
+                                  title={rowHasFunds ? `Pay ${li.worker_name} via ${pMode}` : `Insufficient ${pMode === 'CASH' ? 'Unit Cash' : 'Unit Bank'} balance`}
+                                  onClick={() => void handleResolveRequest(r.id, 'PAY_SALARY', undefined, undefined, selectedSalaryBankId, [idx])}
+                                  style={{
+                                    background: rowHasFunds ? '#16a34a' : '#94a3b8',
+                                    color: '#fff',
+                                    border: 'none',
+                                    padding: '3px 9px',
+                                    borderRadius: '5px',
+                                    fontSize: '11px',
+                                    fontWeight: 700,
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  Pay {pMode === 'CASH' ? 'Cash' : 'Bank/UPI'}
+                                </button>
+                              )}
+                            </div>
                           </div>
                         );
                       })}
                     </div>
                   )}
 
-                  {r.resolution_note && r.status !== 'OPEN' && (
+                  {(r.resolution_note || r.resolved_by) && r.status !== 'OPEN' && (
                     <div style={{ fontSize: '12px', color: '#15803d', marginTop: '7px', fontWeight: 600 }}>
-                      ✓ {formatTreasurySplit(r)} (by {r.resolved_by})
+                      {r.request_type === 'SALARY'
+                        ? `✓ ${formatTreasurySplit(r)} (by ${r.resolved_by || 'Accounts Dept'})`
+                        : `✓ ${r.status === 'COMPLETED_PAID' || r.status === 'CLOSED' ? 'PAID & Completed' : r.status} by ${r.resolved_by || 'Accounts Dept'}${r.resolved_at ? ` on ${r.resolved_at}` : ''}${r.payment_mode ? ` • ${r.payment_mode}` : ''}${r.payment_ref_no ? ` (Ref: ${r.payment_ref_no})` : ''}${r.resolution_note ? ` — ${r.resolution_note}` : ''}`}
                     </div>
                   )}
                 </div>
@@ -1322,7 +1461,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
             <h3 style={{ margin: '0 0 14px 0', fontSize: '17px', color: '#312e81' }}>
               {editingSalaryReqId
                 ? `Review & Edit Salary Sheet (${editingSalaryReqNo})`
-                : '+ Salary & Wages Payout Sheet (Notify Head Office)'}
+                : '+ Salary & Wages Payout Sheet'}
             </h3>
             <form onSubmit={handleSubmitSalary} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.25fr 1.25fr', gap: '10px' }}>
@@ -1792,12 +1931,12 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               </div>
 
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><label style={{ fontSize: '12px', fontWeight: 600 }}>Notes for Head Office (Bank / Cash Instruction)</label><button type="button" onClick={() => setSalDetails('Transfer to worker bank accounts and send cash')} style={{ fontSize: '10.5px', color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd', borderRadius: '4px', padding: '1px 6px', cursor: 'pointer', fontWeight: 600 }}>Use Example</button></div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><label style={{ fontSize: '12px', fontWeight: 600 }}>Notes / Bank &amp; Cash Instruction</label><button type="button" onClick={() => setSalDetails('Transfer to worker bank accounts and unit cash')} style={{ fontSize: '10.5px', color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd', borderRadius: '4px', padding: '1px 6px', cursor: 'pointer', fontWeight: 600 }}>Use Example</button></div>
                 <input
                   type="text"
                   value={salDetails}
                   onChange={(e) => setSalDetails(e.target.value)}
-                  placeholder="e.g. Transfer to worker bank accounts or send cash"
+                  placeholder="e.g. Monthly worker salary & bank/cash payout instruction"
                   style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }}
                 />
               </div>
@@ -1809,13 +1948,13 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                     type="button"
                     onClick={() => void submitSalarySheet(true)}
                     style={{ padding: '8px 15px', borderRadius: '6px', border: 'none', background: '#059669', color: '#fff', fontWeight: 700, cursor: 'pointer' }}
-                    title="Pay directly from your own Division Bank balance without sending notification to Head Office"
+                    title="Pay directly from your own Division Bank balance"
                   >
                     Pay Directly from Unit Bank
                   </button>
                 )}
                 <button type="submit" style={{ padding: '8px 16px', borderRadius: '6px', border: 'none', background: '#4f46e5', color: '#fff', fontWeight: 700, cursor: 'pointer' }}>
-                  <Send size={13} style={{ verticalAlign: 'middle', marginRight: '4px' }} /> {editingSalaryReqId ? 'Save Updated Salary Sheet' : 'Send Salary Sheet to HO'}
+                  <Send size={13} style={{ verticalAlign: 'middle', marginRight: '4px' }} /> {editingSalaryReqId ? 'Save Updated Salary Sheet' : 'Save Salary Sheet'}
                 </button>
               </div>
             </form>
@@ -1823,16 +1962,18 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
         </div>
       )}
 
-      {/* MODAL 2: + Expense / Worker Advance */}
+      {/* MODAL 2: + Expense / Worker Advance / Lumpsum Fund Request */}
       {showExpenseModal && (
         <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1200 }}>
           <div style={{ background: '#fff', borderRadius: '12px', width: '500px', maxWidth: '95vw', padding: '22px' }}>
-            <h3 style={{ margin: '0 0 14px 0', fontSize: '17px', color: '#991b1b' }}>
-              + Division Expense / Worker Advance
+            <h3 style={{ margin: '0 0 14px 0', fontSize: '17px', color: expCategory === 'Petty Cash Credit Top-Up Request' ? '#6d28d9' : '#991b1b' }}>
+              {expCategory === 'Petty Cash Credit Top-Up Request'
+                ? '+ Request Lumpsum Unit Fund (To Unit Bank)'
+                : '+ Division Expense / Worker Advance'}
             </h3>
             <form onSubmit={handleSubmitExpense} style={{ display: 'flex', flexDirection: 'column', gap: '11px' }}>
               <div>
-                <label style={{ fontSize: '12px', fontWeight: 600 }}>Expense / Advance Category *</label>
+                <label style={{ fontSize: '12px', fontWeight: 600 }}>Request / Expense Category *</label>
                 <select
                   value={expCategory}
                   onChange={(e) => {
@@ -1842,10 +1983,18 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                   style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }}
                 >
                   {EXPENSE_CATEGORIES.map((cat) => (
-                    <option key={cat} value={cat}>{cat}</option>
+                    <option key={cat} value={cat}>
+                      {cat === 'Petty Cash Credit Top-Up Request' ? 'Lumpsum Unit Fund / Petty Cash Request (To Unit Bank)' : cat}
+                    </option>
                   ))}
                 </select>
               </div>
+
+              {expCategory === 'Petty Cash Credit Top-Up Request' && (
+                <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: '7px', padding: '8px 10px', fontSize: '11.5px', color: '#5b21b6' }}>
+                  Unit ma month ke operations mate lumpsum amount (e.g. ₹5,00,000) mango. Accounts Dept transfer karsha etle tamari <strong>Unit Bank</strong> ma jama thashe, pachi tame withdraw ke bank transfer freely kari shaksho.
+                </div>
+              )}
 
               {expCategory !== 'Petty Cash Credit Top-Up Request' && (
                 <div>
@@ -1891,26 +2040,28 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                 </div>
               )}
 
-              <div>
-                <label style={{ fontSize: '12px', fontWeight: 600 }}>Payment Mode</label>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '6px', marginTop: '4px' }}>
-                  {(['CASH', 'UPI', 'ONLINE', 'CHEQUE'] as const).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => setExpPaymentMode(mode)}
-                      style={{
-                        padding: '6px', borderRadius: '5px', cursor: 'pointer', fontSize: '12.5px', fontWeight: 700,
-                        border: expPaymentMode === mode ? '2px solid #dc2626' : '1px solid #cbd5e1',
-                        background: expPaymentMode === mode ? '#fef2f2' : '#fff',
-                        color: expPaymentMode === mode ? '#b91c1c' : '#475569',
-                      }}
-                    >
-                      {mode}
-                    </button>
-                  ))}
+              {expCategory !== 'Petty Cash Credit Top-Up Request' && (
+                <div>
+                  <label style={{ fontSize: '12px', fontWeight: 600 }}>Payment Mode</label>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '6px', marginTop: '4px' }}>
+                    {(['CASH', 'UPI', 'ONLINE', 'CHEQUE'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setExpPaymentMode(mode)}
+                        style={{
+                          padding: '6px', borderRadius: '5px', cursor: 'pointer', fontSize: '12.5px', fontWeight: 700,
+                          border: expPaymentMode === mode ? '2px solid #dc2626' : '1px solid #cbd5e1',
+                          background: expPaymentMode === mode ? '#fef2f2' : '#fff',
+                          color: expPaymentMode === mode ? '#b91c1c' : '#475569',
+                        }}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                 <div>
@@ -1925,35 +2076,39 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: '10px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: expCategory === 'Petty Cash Credit Top-Up Request' ? '1fr' : '1.3fr 1fr', gap: '10px' }}>
+                {expCategory !== 'Petty Cash Credit Top-Up Request' && (
+                  <div>
+                    <label style={{ fontSize: '12px', fontWeight: 600 }}>
+                      {expCategory === 'Worker / Staff Salary Advance' ? 'Worker / Staff Name *' : 'Payee / Vendor Name'}
+                    </label>
+                    <input
+                      type="text"
+                      required={expCategory === 'Worker / Staff Salary Advance'}
+                      value={expPayee}
+                      onChange={(e) => setExpPayee(e.target.value)}
+                      placeholder={expCategory === 'Worker / Staff Salary Advance' ? 'Exact worker name (auto-deducted in salary)' : 'e.g. Patel Electric'}
+                      style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }}
+                    />
+                  </div>
+                )}
                 <div>
                   <label style={{ fontSize: '12px', fontWeight: 600 }}>
-                    {expCategory === 'Worker / Staff Salary Advance' ? 'Worker / Staff Name *' : 'Payee / Vendor Name'}
+                    {expCategory === 'Petty Cash Credit Top-Up Request' ? `Lumpsum Amount Needed (${symbol}) *` : `Amount (${symbol}) *`}
                   </label>
-                  <input
-                    type="text"
-                    required={expCategory === 'Worker / Staff Salary Advance'}
-                    value={expPayee}
-                    onChange={(e) => setExpPayee(e.target.value)}
-                    placeholder={expCategory === 'Worker / Staff Salary Advance' ? 'Exact worker name (auto-deducted in salary)' : 'e.g. Patel Electric'}
-                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }}
-                  />
-                </div>
-                <div>
-                  <label style={{ fontSize: '12px', fontWeight: 600 }}>Amount ({symbol}) *</label>
-                  <input type="number" step="0.01" min="0.01" required value={expAmount} onChange={(e) => setExpAmount(e.target.value)} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }} />
+                  <input type="number" step="0.01" min="0.01" required value={expAmount} onChange={(e) => setExpAmount(e.target.value)} placeholder={expCategory === 'Petty Cash Credit Top-Up Request' ? 'e.g. 500000' : ''} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }} />
                 </div>
               </div>
 
               <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><label style={{ fontSize: '12px', fontWeight: 600 }}>Remarks / Bill Ref</label><button type="button" onClick={() => setExpNotes('Advance for medical / Loom maintenance')} style={{ fontSize: '10.5px', color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd', borderRadius: '4px', padding: '1px 6px', cursor: 'pointer', fontWeight: 600 }}>Use Example</button></div>
-                <input type="text" value={expNotes} onChange={(e) => setExpNotes(e.target.value)} placeholder="e.g. Advance for medical / Loom maintenance" style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }} />
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><label style={{ fontSize: '12px', fontWeight: 600 }}>{expCategory === 'Petty Cash Credit Top-Up Request' ? 'Purpose / Month Note' : 'Remarks / Bill Ref'}</label><button type="button" onClick={() => setExpNotes(expCategory === 'Petty Cash Credit Top-Up Request' ? '1 Month Lumpsum Petty Cash & Unit Expenses' : 'Advance for medical / Loom maintenance')} style={{ fontSize: '10.5px', color: '#0284c7', background: '#e0f2fe', border: '1px solid #bae6fd', borderRadius: '4px', padding: '1px 6px', cursor: 'pointer', fontWeight: 600 }}>Use Example</button></div>
+                <input type="text" value={expNotes} onChange={(e) => setExpNotes(e.target.value)} placeholder={expCategory === 'Petty Cash Credit Top-Up Request' ? 'e.g. Dec 2026 Lumpsum Unit Fund (₹5 Lakhs)' : 'e.g. Advance for medical / Loom maintenance'} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }} />
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '6px' }}>
                 <button type="button" onClick={() => setShowExpenseModal(false)} style={{ padding: '8px 14px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}>Cancel</button>
-                <button type="submit" style={{ padding: '8px 16px', borderRadius: '6px', border: 'none', background: '#dc2626', color: '#fff', fontWeight: 700, cursor: 'pointer' }}>
-                  {expMode === 'COUNTER_RECEIPT' && expCategory !== 'Petty Cash Credit Top-Up Request' ? 'Settle & Record (-)' : (expMode as string) === 'UNIT_BANK_DIRECT' && expCategory !== 'Petty Cash Credit Top-Up Request' ? 'Pay Directly from Unit Bank' : 'Send Request to HO'}
+                <button type="submit" style={{ padding: '8px 16px', borderRadius: '6px', border: 'none', background: expCategory === 'Petty Cash Credit Top-Up Request' ? '#7c3aed' : '#dc2626', color: '#fff', fontWeight: 700, cursor: 'pointer' }}>
+                  {expMode === 'COUNTER_RECEIPT' && expCategory !== 'Petty Cash Credit Top-Up Request' ? 'Settle & Record (-)' : (expMode as string) === 'UNIT_BANK_DIRECT' && expCategory !== 'Petty Cash Credit Top-Up Request' ? 'Pay Directly from Unit Bank' : expCategory === 'Petty Cash Credit Top-Up Request' ? 'Send Lumpsum Fund Request' : 'Send Request to HO'}
                 </button>
               </div>
             </form>

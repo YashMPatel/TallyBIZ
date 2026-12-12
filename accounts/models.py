@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django.db import models
 from django.contrib.auth.models import User
 
@@ -365,6 +366,21 @@ class CompanyBankAccount(models.Model):
     @property
     def ledger_name(self):
         return f"Bank - {self.account_name}"
+
+    def get_available_balance(self):
+        qs = GLEntry.objects.filter(
+            company_id=self.company_id,
+            is_cancelled=False,
+            account=self.ledger_name,
+        )
+        if self.unit_id:
+            qs = qs.filter(unit_id=self.unit_id)
+        agg = qs.aggregate(dr=models.Sum('debit'), cr=models.Sum('credit'))
+        dr = agg['dr'] or Decimal('0.00')
+        cr = agg['cr'] or Decimal('0.00')
+        has_opening_gl = qs.filter(voucher_type='Opening Balance').exists()
+        unposted_opening = Decimal('0.00') if has_opening_gl else (self.opening_balance or Decimal('0.00'))
+        return (unposted_opening + dr - cr).quantize(Decimal('0.01'))
 
     def __str__(self):
         return f"{self.account_name} ({self.get_purpose_display()})"

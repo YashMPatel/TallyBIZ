@@ -49,6 +49,7 @@ class BankAccountListCreateAPIView(APIView):
                 'unit_name': acc.unit.name if acc.unit else 'Head Office / All',
                 'opening_balance': float(acc.opening_balance),
                 'current_balance': float(curr_bal),
+                'available_balance': float(acc.get_available_balance()),
                 'total_inflow': float(dr),
                 'total_outflow': float(cr),
             })

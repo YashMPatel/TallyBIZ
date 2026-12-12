@@ -17,7 +17,24 @@ import {
 } from 'lucide-react';
 import type { Customer, GLEntryRow, PaymentEntry, PurchaseInvoice, SalesInvoice, Supplier } from '../../types/erp';
 import { exportToCSV } from '../../utils/erpHelpers';
-import { buildSalaryRequestLedgerRows, exactAccountMatch, formatSalaryGlParticulars, getStaffLedgerBalance, isEmployeeLedgerRow } from '../../utils/glHelpers';
+import {
+  buildSalaryRequestLedgerRows,
+  buildStatementVoucherGroups,
+  exactAccountMatch,
+  getStaffLedgerBalance,
+  isEmployeeLedgerRow,
+  mergeUniqueSalaryLedgerRows,
+  normalizePartyKey,
+  type StatementBuildResult,
+  type StatementVoucherGroup,
+} from '../../utils/glHelpers';
+
+export interface LedgerPrintPayload {
+  entries: GLEntryRow[];
+  groups: StatementVoucherGroup[];
+  totals: StatementBuildResult['totals'];
+  periodLabel: string;
+}
 
 interface AccountsTabProps {
   activeCompanyId?: number;
@@ -42,6 +59,7 @@ interface AccountsTabProps {
   totalCredit: number;
   closingBalance: number;
   setShowLedgerPrintModal: (show: boolean) => void;
+  onOpenLedgerPrint?: (payload: LedgerPrintPayload) => void;
   onNewJournalEntry: () => void;
   onNavigateToVoucher: (voucherNo: string, voucherType: string, row: GLEntryRow) => void;
 }
@@ -84,6 +102,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   totalCredit,
   closingBalance,
   setShowLedgerPrintModal,
+  onOpenLedgerPrint,
   onNewJournalEntry,
   onNavigateToVoucher,
 }) => {
@@ -94,14 +113,18 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   const [selectedFolder, setSelectedFolder] = useState<'ALL' | 'DEBTORS' | 'CREDITORS' | 'MISC' | 'STAFF' | 'EXPENSES' | 'BANK_CAPITAL'>('ALL');
   const [directorySearch, setDirectorySearch] = useState('');
   const [glSearchText, setGlSearchText] = useState('');
-  const [periodPreset, setPeriodPreset] = useState<'ALL' | 'TODAY' | 'THIS_MONTH' | 'LAST_MONTH' | 'THIS_YEAR' | 'FY_2026_27' | 'FY_2025_26'>('ALL');
+  const [periodPreset, setPeriodPreset] = useState<'ALL' | 'TODAY' | 'DAY' | 'THIS_MONTH' | 'LAST_MONTH' | 'MONTH' | 'THIS_YEAR' | 'YEAR' | 'FY_2026_27' | 'FY_2025_26' | 'FY_2024_25' | 'CUSTOM'>('ALL');
+  const [dayPicker, setDayPicker] = useState('');
+  const [monthPicker, setMonthPicker] = useState('');
+  const [yearPicker, setYearPicker] = useState('');
+  const [fyPicker, setFyPicker] = useState('');
   const [expandedVouchers, setExpandedVouchers] = useState<Record<string, boolean>>({});
   const [groupByVoucher, setGroupByVoucher] = useState<boolean>(true);
   const [allGlCache, setAllGlCache] = useState<GLEntryRow[]>(() =>
     glPartyFilter === 'all' && glAccountFilter === 'all' ? glEntries : []
   );
   const [workerMasterNames, setWorkerMasterNames] = useState<string[]>([]);
-  const [staffPayrollMap, setStaffPayrollMap] = useState<Record<string, { net: number; count: number; info: string }>>({});
+  const [staffPayrollMap, setStaffPayrollMap] = useState<Record<string, { displayName: string; net: number; count: number; info: string }>>({});
   const [staffGlRows, setStaffGlRows] = useState<GLEntryRow[]>([]);
 
   // Preserve full consolidated GL snapshot whenever unfiltered glEntries load so Back never loses other ledgers
@@ -131,7 +154,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     const base = (import.meta as any).env?.VITE_API_URL || 'http://127.0.0.1:8000/api';
     Promise.allSettled([
       fetch(`${base}/production/workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
-      fetch(`${base}/accounts/workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
+      fetch(`${base}/accounts/unit-workers/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : { workers: [] })),
       fetch(`${base}/accounts/employees/${q}`, { headers: hdrs }).then((r) => (r.ok ? r.json() : [])),
       fetch(`${base}/accounts/requests/${q}`, { headers: hdrs }).then((r) => {
         if (!r.ok) throw new Error(`Salary request list failed with HTTP ${r.status}.`);
@@ -142,9 +165,15 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       const names = new Set<string>();
       for (const res of results.slice(0, 3)) {
         if (res.status !== 'fulfilled') continue;
-        const arr = Array.isArray(res.value) ? res.value : Array.isArray(res.value?.results) ? res.value.results : [];
+        const arr = Array.isArray(res.value)
+          ? res.value
+          : Array.isArray(res.value?.workers)
+            ? res.value.workers
+            : Array.isArray(res.value?.results)
+              ? res.value.results
+              : [];
         for (const w of arr) {
-          const n = String(w.name || w.worker_name || w.employee_name || w.full_name || '').trim();
+          const n = String(w.name || w.worker_name || w.employee_name || w.full_name || '').replace(/[\s\u00A0]+/g, ' ').trim();
           if (n) names.add(n);
         }
       }
@@ -159,11 +188,12 @@ export const AccountsTab: FC<AccountsTabProps> = ({
             : []
         : [];
       const salaryRows = buildSalaryRequestLedgerRows(requests);
-      const payrollMap: Record<string, { net: number; count: number; info: string }> = {};
+      const payrollMap: Record<string, { displayName: string; net: number; count: number; info: string }> = {};
       for (const row of salaryRows) {
-        const key = String(row.party || '').trim().toLowerCase();
+        const cleanDisplay = String(row.party || '').replace(/[\s\u00A0]+/g, ' ').trim();
+        const key = normalizePartyKey(cleanDisplay);
         if (!key) continue;
-        const current = payrollMap[key] || { net: 0, count: 0, info: 'Employee Payroll & Advances' };
+        const current = payrollMap[key] || { displayName: cleanDisplay, net: 0, count: 0, info: 'Employee Payroll & Advances' };
         current.net -= Number(row.credit || 0);
         current.count += 1;
         payrollMap[key] = current;
@@ -177,14 +207,10 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   }, [activeCompanyId]);
 
   const directoryGl = allGlCache.length > 0 ? allGlCache : glEntries;
-  const directoryEntries = useMemo(() => {
-    const fallbackRows = staffGlRows.filter((fallback) => !directoryGl.some((entry) =>
-      entry.voucher_no === fallback.voucher_no &&
-      String(entry.party || '').trim().toLowerCase() === String(fallback.party || '').trim().toLowerCase() &&
-      String(entry.account || '').trim().toLowerCase() === 'salaries payable',
-    ));
-    return [...directoryGl, ...fallbackRows];
-  }, [directoryGl, staffGlRows]);
+  const directoryEntries = useMemo(
+    () => mergeUniqueSalaryLedgerRows(directoryGl, staffGlRows),
+    [directoryGl, staffGlRows],
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -348,18 +374,18 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       ...allPartyNames,
       ...Array.from(payWorkerNames),
       ...workerMasterNames,
-      ...Object.keys(staffPayrollMap),
-      ...Array.from(payMiscNames),
       ...directoryEntries.map((g) => g.party).filter((p): p is string => Boolean(p && p.trim() && p !== '-')),
+      ...Object.values(staffPayrollMap).map((v) => v.displayName),
+      ...Array.from(payMiscNames),
     ]));
 
     for (const rawName of extraParties) {
-      const name = rawName.trim();
-      const lower = name.toLowerCase();
-      if (seen.has(`P:${lower}`)) continue;
+      const name = rawName.replace(/[\s\u00A0]+/g, ' ').trim();
+      const lower = normalizePartyKey(name);
+      if (!lower || seen.has(`P:${lower}`)) continue;
       seen.add(`P:${lower}`);
 
-      const rows = directoryEntries.filter((g) => (g.party || '').trim().toLowerCase() === lower);
+      const rows = directoryEntries.filter((g) => normalizePartyKey(g.party) === lower);
       const hint = rows.map((r) => `${r.party_type || ''} ${r.account || ''} ${r.voucher_type || ''} ${r.remarks || ''}`).join(' ').toLowerCase();
       const glNet = rows.reduce((sum, row) => sum + Number(row.debit || 0) - Number(row.credit || 0), 0);
       const staffNet = getStaffLedgerBalance(rows);
@@ -375,7 +401,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       const isWorker =
         !isDivisionParty && (
           payWorkerNames.has(name) ||
-          workerMasterNames.some((worker) => worker.toLowerCase() === lower) ||
+          workerMasterNames.some((worker) => normalizePartyKey(worker) === lower) ||
           Boolean(staffPayrollMap[lower]) ||
           rows.some(isEmployeeLedgerRow) ||
           hint.includes('salary') ||
@@ -575,28 +601,42 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     });
   }, [masterLedgers, selectedFolder, directorySearch]);
 
-  const combinedGlEntries = useMemo(() => [...glEntries, ...staffGlRows], [glEntries, staffGlRows]);
+  const datedStaffGlRows = useMemo(() => staffGlRows.filter((row) => {
+    const d = String(row.posting_date || '').slice(0, 10);
+    if (fromDate && d && d < fromDate) return false;
+    if (toDate && d && d > toDate) return false;
+    return true;
+  }), [staffGlRows, fromDate, toDate]);
+
+  const combinedGlEntries = useMemo(
+    () => mergeUniqueSalaryLedgerRows(glEntries, datedStaffGlRows),
+    [glEntries, datedStaffGlRows],
+  );
   const filteredRawEntries = useMemo(() => combinedGlEntries.filter((g) => {
     if (glAccountFilter && glAccountFilter !== 'all') {
       if (!exactAccountMatch(g.account || '', glAccountFilter)) return false;
     }
     if (glPartyFilter && glPartyFilter !== 'all') {
-      if ((g.party || '').trim().toLowerCase() !== glPartyFilter.trim().toLowerCase()) return false;
+      if (normalizePartyKey(g.party) !== normalizePartyKey(glPartyFilter)) return false;
     }
     const q = glSearchText.trim().toLowerCase();
     if (!q) return true;
-    return `${g.posting_date} ${g.voucher_type} ${g.voucher_no} ${g.account} ${g.party || ''} ${g.remarks || ''}`.toLowerCase().includes(q);
+    return `${g.posting_date} ${g.voucher_type} ${g.voucher_no} ${g.account} ${g.party || ''} ${g.remarks || ''} ${g.deduction_details || ''}`.toLowerCase().includes(q);
   }), [combinedGlEntries, glAccountFilter, glPartyFilter, glSearchText]);
 
   const chronoEntries = useMemo(() => [...filteredRawEntries].sort(
     (a, b) => String(a.posting_date || '').localeCompare(String(b.posting_date || '')) || (Number(a.id || 0) - Number(b.id || 0))
   ), [filteredRawEntries]);
 
-  const { displayedGlEntries, effectiveDebit, effectiveCredit, effectiveClosing, monthlySummary } = useMemo(() => {
+  const statementResult = useMemo(
+    () => buildStatementVoucherGroups(filteredRawEntries, invoices, purchases, symbol, glAccountFilter),
+    [filteredRawEntries, invoices, purchases, symbol, glAccountFilter],
+  );
+
+  const { displayedGlEntries, effectiveDebit, effectiveCredit, effectiveClosing, effectiveGross, effectiveTax, effectiveDeduction, monthlySummary } = useMemo(() => {
     let calcDebit = 0;
     let calcCredit = 0;
     let calcRunning = 0;
-    const monthMap = new Map<string, { month: string; plus: number; minus: number; count: number }>();
 
     const chronoWithBal = chronoEntries.map((row) => {
       const dr = Number(row.debit || 0);
@@ -604,25 +644,23 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       calcDebit += dr;
       calcCredit += cr;
       calcRunning += (dr - cr);
-
-      const ym = String(row.posting_date || '').slice(0, 7) || 'Unknown';
-      const cur = monthMap.get(ym) || { month: ym, plus: 0, minus: 0, count: 0 };
-      cur.plus += dr;
-      cur.minus += cr;
-      cur.count += 1;
-      monthMap.set(ym, cur);
-
       return { ...row, balance: Number(calcRunning.toFixed(2)) };
     });
 
+    const hasGrouped = groupByVoucher && statementResult.groups.length > 0;
+    const hasRows = chronoEntries.length > 0;
+
     return {
       displayedGlEntries: [...chronoWithBal].reverse(),
-      effectiveDebit: glEntries.length > 0 ? calcDebit : totalDebit,
-      effectiveCredit: glEntries.length > 0 ? calcCredit : totalCredit,
-      effectiveClosing: glEntries.length > 0 ? calcRunning : closingBalance,
-      monthlySummary: Array.from(monthMap.values()).sort((a, b) => b.month.localeCompare(a.month)),
+      effectiveDebit: hasGrouped ? statementResult.totals.debit : (hasRows ? calcDebit : totalDebit),
+      effectiveCredit: hasGrouped ? statementResult.totals.credit : (hasRows ? calcCredit : totalCredit),
+      effectiveClosing: hasGrouped ? statementResult.totals.closing : (hasRows ? calcRunning : closingBalance),
+      effectiveGross: statementResult.totals.gross,
+      effectiveTax: statementResult.totals.tax,
+      effectiveDeduction: statementResult.totals.deduction,
+      monthlySummary: statementResult.monthlySummary,
     };
-  }, [chronoEntries, glEntries.length, totalDebit, totalCredit, closingBalance]);
+  }, [chronoEntries, groupByVoucher, statementResult, totalDebit, totalCredit, closingBalance]);
 
   const applyPeriodPreset = (val: typeof periodPreset) => {
     setPeriodPreset(val);
@@ -630,19 +668,85 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     const y = now.getFullYear();
     const m = String(now.getMonth() + 1).padStart(2, '0');
     const d = String(now.getDate()).padStart(2, '0');
-    if (val === 'ALL') { setFromDate(''); setToDate(''); }
-    else if (val === 'TODAY') { setFromDate(`${y}-${m}-${d}`); setToDate(`${y}-${m}-${d}`); }
-    else if (val === 'THIS_MONTH') { setFromDate(`${y}-${m}-01`); setToDate(`${y}-${m}-${new Date(y, now.getMonth() + 1, 0).getDate()}`); }
-    else if (val === 'LAST_MONTH') {
+    if (val === 'ALL') {
+      setDayPicker(''); setMonthPicker(''); setYearPicker(''); setFyPicker('');
+      setFromDate(''); setToDate('');
+    } else if (val === 'TODAY') {
+      const iso = `${y}-${m}-${d}`;
+      setDayPicker(iso); setMonthPicker(''); setYearPicker(''); setFyPicker('');
+      setFromDate(iso); setToDate(iso);
+    } else if (val === 'THIS_MONTH') {
+      setDayPicker(''); setMonthPicker(`${y}-${m}`); setYearPicker(''); setFyPicker('');
+      setFromDate(`${y}-${m}-01`); setToDate(`${y}-${m}-${new Date(y, now.getMonth() + 1, 0).getDate()}`);
+    } else if (val === 'LAST_MONTH') {
       const prev = new Date(y, now.getMonth() - 1, 1);
       const py = prev.getFullYear();
       const pm = String(prev.getMonth() + 1).padStart(2, '0');
+      setDayPicker(''); setMonthPicker(`${py}-${pm}`); setYearPicker(''); setFyPicker('');
       setFromDate(`${py}-${pm}-01`);
       setToDate(`${py}-${pm}-${new Date(py, prev.getMonth() + 1, 0).getDate()}`);
-    } else if (val === 'THIS_YEAR') { setFromDate(`${y}-01-01`); setToDate(`${y}-12-31`); }
-    else if (val === 'FY_2026_27') { setFromDate('2026-04-01'); setToDate('2027-03-31'); }
-    else if (val === 'FY_2025_26') { setFromDate('2025-04-01'); setToDate('2026-03-31'); }
+    } else if (val === 'THIS_YEAR') {
+      setDayPicker(''); setMonthPicker(''); setYearPicker(String(y)); setFyPicker('');
+      setFromDate(`${y}-01-01`); setToDate(`${y}-12-31`);
+    } else if (val === 'FY_2026_27') {
+      setDayPicker(''); setMonthPicker(''); setYearPicker(''); setFyPicker('2026-27');
+      setFromDate('2026-04-01'); setToDate('2027-03-31');
+    } else if (val === 'FY_2025_26') {
+      setDayPicker(''); setMonthPicker(''); setYearPicker(''); setFyPicker('2025-26');
+      setFromDate('2025-04-01'); setToDate('2026-03-31');
+    } else if (val === 'FY_2024_25') {
+      setDayPicker(''); setMonthPicker(''); setYearPicker(''); setFyPicker('2024-25');
+      setFromDate('2024-04-01'); setToDate('2025-03-31');
+    }
   };
+
+  const applyDayFilter = (isoDate: string) => {
+    setDayPicker(isoDate);
+    setMonthPicker(''); setYearPicker(''); setFyPicker('');
+    if (!isoDate) { setPeriodPreset('ALL'); setFromDate(''); setToDate(''); return; }
+    setPeriodPreset('DAY');
+    setFromDate(isoDate);
+    setToDate(isoDate);
+  };
+
+  const applyMonthFilter = (ym: string) => {
+    setMonthPicker(ym);
+    setDayPicker(''); setYearPicker(''); setFyPicker('');
+    if (!ym) { setPeriodPreset('ALL'); setFromDate(''); setToDate(''); return; }
+    const [yy, mm] = ym.split('-').map(Number);
+    const lastDay = new Date(yy, mm, 0).getDate();
+    setPeriodPreset('MONTH');
+    setFromDate(`${ym}-01`);
+    setToDate(`${ym}-${String(lastDay).padStart(2, '0')}`);
+  };
+
+  const applyYearFilter = (yr: string) => {
+    setYearPicker(yr);
+    setDayPicker(''); setMonthPicker(''); setFyPicker('');
+    if (!yr) { setPeriodPreset('ALL'); setFromDate(''); setToDate(''); return; }
+    setPeriodPreset('YEAR');
+    setFromDate(`${yr}-01-01`);
+    setToDate(`${yr}-12-31`);
+  };
+
+  const applyFyFilter = (fy: string) => {
+    setFyPicker(fy);
+    setDayPicker(''); setMonthPicker(''); setYearPicker('');
+    if (!fy) { setPeriodPreset('ALL'); setFromDate(''); setToDate(''); return; }
+    const startYear = Number(fy.split('-')[0]);
+    setPeriodPreset(fy === '2026-27' ? 'FY_2026_27' : fy === '2025-26' ? 'FY_2025_26' : 'FY_2024_25');
+    setFromDate(`${startYear}-04-01`);
+    setToDate(`${startYear + 1}-03-31`);
+  };
+
+  const periodLabel = useMemo(() => {
+    if (dayPicker) return `Day: ${dayPicker}`;
+    if (monthPicker) return `Month: ${monthPicker}`;
+    if (yearPicker) return `Year: ${yearPicker}`;
+    if (fyPicker) return `FY ${fyPicker} (${fromDate} to ${toDate})`;
+    if (fromDate || toDate) return `${fromDate || 'Start'} to ${toDate || 'Today'}`;
+    return 'All Time';
+  }, [dayPicker, monthPicker, yearPicker, fyPicker, fromDate, toDate]);
 
   const openLedgerStatement = (item: LedgerRowItem) => {
     if (item.filterType === 'PARTY') {
@@ -932,14 +1036,19 @@ export const AccountsTab: FC<AccountsTabProps> = ({
               <div style={{ display: 'flex', gap: '8px' }}>
                 <button
                   onClick={() => {
-                    const exportData = displayedGlEntries.map((r) => ({
-                      Date: r.posting_date,
-                      Voucher: `${r.voucher_type} #${r.voucher_no}`,
-                      Account: r.account,
-                      Party: r.party || '-',
-                      [`Debit (${symbol})`]: r.debit,
-                      [`Credit (${symbol})`]: r.credit,
-                      [`Net Balance (${symbol})`]: r.balance,
+                    const exportData = statementResult.groups.map((g) => ({
+                      Date: g.posting_date,
+                      Voucher: `${g.voucher_type} #${g.voucher_no}`,
+                      Status: g.paymentStatus,
+                      Particulars: g.summaryText,
+                      Party: g.party || '-',
+                      [`Gross / Base (${symbol})`]: g.grossAmt,
+                      [`Tax (${symbol})`]: g.taxAmt,
+                      [`Other Cut (${symbol})`]: g.deductionAmt,
+                      'Cut Details': g.deductionDetails || '-',
+                      [`Debit (${symbol})`]: g.primaryDr,
+                      [`Credit (${symbol})`]: g.primaryCr,
+                      [`Net Balance (${symbol})`]: g.closingBal,
                     }));
                     exportToCSV(exportData, `Ledger_${activeLedgerTitle.replace(/\s+/g, '_')}`);
                   }}
@@ -948,7 +1057,18 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                   <Download size={14} /> Export CSV
                 </button>
                 <button
-                  onClick={() => setShowLedgerPrintModal(true)}
+                  onClick={() => {
+                    if (onOpenLedgerPrint) {
+                      onOpenLedgerPrint({
+                        entries: displayedGlEntries,
+                        groups: statementResult.groups,
+                        totals: statementResult.totals,
+                        periodLabel,
+                      });
+                    } else {
+                      setShowLedgerPrintModal(true);
+                    }
+                  }}
                   style={{ display: 'flex', alignItems: 'center', gap: '5px', background: '#0284c7', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: '6px', cursor: 'pointer', fontWeight: '600', fontSize: '12px' }}
                 >
                   <Printer size={14} /> Print Statement
@@ -956,14 +1076,58 @@ export const AccountsTab: FC<AccountsTabProps> = ({
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '10px' }}>
+              <div>
+                <label style={{ fontSize: '11px', fontWeight: '600', color: '#475569' }}>Day</label>
+                <input
+                  type="date"
+                  value={dayPicker}
+                  onChange={(e) => applyDayFilter(e.target.value)}
+                  style={{ width: '100%', padding: '6px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box', fontSize: '12px' }}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', fontWeight: '600', color: '#475569' }}>Month</label>
+                <input
+                  type="month"
+                  value={monthPicker}
+                  onChange={(e) => applyMonthFilter(e.target.value)}
+                  style={{ width: '100%', padding: '6px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box', fontSize: '12px' }}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', fontWeight: '600', color: '#475569' }}>Year</label>
+                <select
+                  value={yearPicker}
+                  onChange={(e) => applyYearFilter(e.target.value)}
+                  style={{ width: '100%', padding: '6px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box', fontSize: '12px', background: '#fff' }}
+                >
+                  <option value="">All Years</option>
+                  {[2027, 2026, 2025, 2024].map((yr) => (
+                    <option key={yr} value={String(yr)}>{yr}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', fontWeight: '600', color: '#475569' }}>Financial Year (F.Y.)</label>
+                <select
+                  value={fyPicker}
+                  onChange={(e) => applyFyFilter(e.target.value)}
+                  style={{ width: '100%', padding: '6px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box', fontSize: '12px', background: '#fff' }}
+                >
+                  <option value="">All F.Y.</option>
+                  <option value="2026-27">FY 2026-27</option>
+                  <option value="2025-26">FY 2025-26</option>
+                  <option value="2024-25">FY 2024-25</option>
+                </select>
+              </div>
               <div>
                 <label style={{ fontSize: '11px', fontWeight: '600', color: '#475569' }}>From Date</label>
                 <input
                   type="date"
                   value={fromDate}
-                  onChange={(e) => { setPeriodPreset('ALL'); setFromDate(e.target.value); }}
-                  style={{ width: '100%', padding: '7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box' }}
+                  onChange={(e) => { setPeriodPreset('CUSTOM'); setDayPicker(''); setMonthPicker(''); setYearPicker(''); setFyPicker(''); setFromDate(e.target.value); }}
+                  style={{ width: '100%', padding: '6px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box', fontSize: '12px' }}
                 />
               </div>
               <div>
@@ -971,24 +1135,24 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                 <input
                   type="date"
                   value={toDate}
-                  onChange={(e) => { setPeriodPreset('ALL'); setToDate(e.target.value); }}
-                  style={{ width: '100%', padding: '7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box' }}
+                  onChange={(e) => { setPeriodPreset('CUSTOM'); setDayPicker(''); setMonthPicker(''); setYearPicker(''); setFyPicker(''); setToDate(e.target.value); }}
+                  style={{ width: '100%', padding: '6px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box', fontSize: '12px' }}
                 />
               </div>
               <div>
-                <label style={{ fontSize: '11px', fontWeight: '600', color: '#475569' }}>Search Voucher / Remarks</label>
+                <label style={{ fontSize: '11px', fontWeight: '600', color: '#475569' }}>Search Voucher / Cuts</label>
                 <input
                   type="text"
-                  placeholder="Filter INV, PUR, PAY, GST, remarks..."
+                  placeholder="INV, PUR, REQ, PF, PT..."
                   value={glSearchText}
                   onChange={(e) => setGlSearchText(e.target.value)}
-                  style={{ width: '100%', padding: '7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box' }}
+                  style={{ width: '100%', padding: '6px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '3px', boxSizing: 'border-box', fontSize: '12px' }}
                 />
               </div>
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px', marginBottom: '16px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px', marginBottom: '12px' }}>
             <div style={{ background: '#f0fdf4', padding: '14px 16px', borderRadius: '10px', border: '1px solid #bbf7d0' }}>
               <span style={{ fontSize: '12px', color: '#166534', fontWeight: '700' }}>Total Debit (+)</span>
               <h3 style={{ margin: '4px 0 0 0', fontSize: '20px', color: '#15803d' }}>
@@ -1006,6 +1170,25 @@ export const AccountsTab: FC<AccountsTabProps> = ({
               <h3 style={{ margin: '4px 0 0 0', fontSize: '20px', color: effectiveClosing >= 0 ? '#15803d' : '#dc2626' }}>
                 {effectiveClosing >= 0 ? '+' : '-'}{symbol} {formatINR(effectiveClosing)} {effectiveClosing >= 0 ? 'Dr (Receivable)' : 'Cr (Payable)'}
               </h3>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '10px', marginBottom: '16px' }}>
+            <div style={{ background: '#f8fafc', padding: '9px 14px', borderRadius: '8px', border: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: '12px', color: '#475569', fontWeight: '700' }}>Gross / Base Total</span>
+              <strong style={{ fontSize: '13.5px', color: '#0f172a' }}>{symbol} {formatINR(effectiveGross)}</strong>
+            </div>
+            <div style={{ background: '#f0f9ff', padding: '9px 14px', borderRadius: '8px', border: '1px solid #bae6fd', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: '12px', color: '#0369a1', fontWeight: '700' }}>Total Tax (GST / PT)</span>
+              <strong style={{ fontSize: '13.5px', color: '#0369a1' }}>{symbol} {formatINR(effectiveTax)}</strong>
+            </div>
+            <div style={{ background: '#fffbeb', padding: '9px 14px', borderRadius: '8px', border: '1px solid #fde68a', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: '12px', color: '#b45309', fontWeight: '700' }}>Other Cuts (PF / Adv / Disc)</span>
+              <strong style={{ fontSize: '13.5px', color: '#b45309' }}>{symbol} {formatINR(effectiveDeduction)}</strong>
+            </div>
+            <div style={{ background: '#f8fafc', padding: '9px 14px', borderRadius: '8px', border: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: '12px', color: '#475569', fontWeight: '700' }}>Period / Vouchers</span>
+              <strong style={{ fontSize: '12.5px', color: '#0f172a' }}>{periodLabel} ({statementResult.groups.length})</strong>
             </div>
           </div>
 
@@ -1051,17 +1234,20 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           </div>
 
           <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', overflowX: 'auto' }}>
-            <table className="gl-fixed-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px', tableLayout: 'auto' }}>
               <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left', color: '#475569' }}>
-                  <th style={{ padding: '10px 10px', width: '32px' }}></th>
-                  <th style={{ padding: '10px 10px', width: '92px' }}>Date</th>
-                  <th style={{ padding: '10px 10px', width: '145px' }}>Voucher</th>
-                  <th style={{ padding: '10px 10px', width: '27%' }}>Particulars &amp; Net + Tax Breakdown</th>
-                  <th style={{ padding: '10px 10px', width: '14%' }}>Party</th>
-                  <th style={{ padding: '10px 10px', width: '14%', textAlign: 'right' }}>Debit (+) ({symbol})</th>
-                  <th style={{ padding: '10px 10px', width: '14%', textAlign: 'right' }}>Credit (-) ({symbol})</th>
-                  <th style={{ padding: '10px 10px', width: '15%', textAlign: 'right' }}>Balance ({symbol})</th>
+                <tr style={{ background: '#f8fafc', borderBottom: '2px solid #cbd5e1', textAlign: 'left', color: '#334155' }}>
+                  <th style={{ padding: '10px 8px', width: '28px' }}></th>
+                  <th style={{ padding: '10px 10px', minWidth: '92px', whiteSpace: 'nowrap' }}>Date</th>
+                  <th style={{ padding: '10px 10px', minWidth: '185px', whiteSpace: 'nowrap' }}>Voucher</th>
+                  <th style={{ padding: '10px 8px', minWidth: '82px', textAlign: 'center', whiteSpace: 'nowrap' }}>Status</th>
+                  <th style={{ padding: '10px 10px', minWidth: '215px' }}>Particulars &amp; Party</th>
+                  <th style={{ padding: '10px 10px', minWidth: '102px', textAlign: 'right', whiteSpace: 'nowrap' }}>Gross / Base ({symbol})</th>
+                  <th style={{ padding: '10px 10px', minWidth: '90px', textAlign: 'right', whiteSpace: 'nowrap' }}>Tax ({symbol})</th>
+                  <th style={{ padding: '10px 10px', minWidth: '135px', textAlign: 'right', whiteSpace: 'nowrap' }}>Other Cut ({symbol})</th>
+                  <th style={{ padding: '10px 10px', minWidth: '105px', textAlign: 'right', whiteSpace: 'nowrap' }}>Debit (+)</th>
+                  <th style={{ padding: '10px 10px', minWidth: '105px', textAlign: 'right', whiteSpace: 'nowrap' }}>Credit (-)</th>
+                  <th style={{ padding: '10px 10px', minWidth: '125px', textAlign: 'right', whiteSpace: 'nowrap' }}>Balance</th>
                 </tr>
               </thead>
               <tbody>
@@ -1069,7 +1255,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                   if (displayedGlEntries.length === 0) {
                     return (
                       <tr>
-                        <td colSpan={8} style={{ padding: '26px', textAlign: 'center', color: '#64748b' }}>
+                        <td colSpan={11} style={{ padding: '26px', textAlign: 'center', color: '#64748b' }}>
                           No ledger transactions found for the selected party or period.
                         </td>
                       </tr>
@@ -1102,11 +1288,15 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                       const dr = Number(r.debit || 0);
                       const cr = Number(r.credit || 0);
                       const bal = Number(r.balance || 0);
+                      const gAmt = Number(r.gross_amount || 0);
+                      const tAmt = Number(r.tax_amount || 0);
+                      const dAmt = Number(r.deduction_amount || 0);
+                      const pStat = String(r.payment_status || 'POSTED');
                       return (
                         <tr key={`${r.id || idx}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                          <td style={{ padding: '9px 10px', color: '#94a3b8' }}>•</td>
+                          <td style={{ padding: '9px 8px', color: '#94a3b8' }}>•</td>
                           <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>{r.posting_date}</td>
-                          <td style={{ padding: '9px 10px' }}>
+                          <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
                             <button
                               type="button"
                               title="Click to open & edit voucher"
@@ -1114,20 +1304,34 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                                 event.stopPropagation();
                                 onNavigateToVoucher(String(r.voucher_no || ''), String(r.voucher_type || ''), r);
                               }}
-                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '3px 8px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}
+                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '3px 9px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-block' }}
                             >
                               {r.voucher_type} #{String(r.voucher_no || '').replace(/^#/, '')}
                             </button>
                           </td>
-                          <td style={{ padding: '9px 10px' }}>{(() => { const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit(r); return (<><div>{r.remarks ? `${r.account} — ${cleanRemarks}` : r.account}</div>{unitLabel && <span style={{ display: 'inline-block', marginTop: '3px', background: '#e0f2fe', color: '#0369a1', fontSize: '10.5px', fontWeight: '700', padding: '1px 7px', borderRadius: '999px' }}>Unit: {unitLabel}</span>}</>); })()}</td>
-                          <td style={{ padding: '9px 10px' }}>{r.party || '-'}</td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', color: '#15803d', fontWeight: '700' }}>
+                          <td style={{ padding: '9px 8px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                            <span style={{
+                              padding: '2px 7px',
+                              borderRadius: '999px',
+                              fontSize: '10.5px',
+                              fontWeight: '800',
+                              background: pStat === 'PAID' ? '#dcfce7' : pStat === 'UNPAID' ? '#fee2e2' : pStat === 'PARTIAL' ? '#fef3c7' : '#f1f5f9',
+                              color: pStat === 'PAID' ? '#15803d' : pStat === 'UNPAID' ? '#b91c1c' : pStat === 'PARTIAL' ? '#b45309' : '#475569',
+                            }}>
+                              {pStat}
+                            </span>
+                          </td>
+                          <td style={{ padding: '9px 10px' }}>{(() => { const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit(r); return (<><div>{r.remarks ? `${r.account} — ${cleanRemarks}` : r.account}</div><div style={{ fontSize: '11px', color: '#64748b' }}>{r.party || '-'}{unitLabel ? ` • Unit: ${unitLabel}` : ''}</div></>); })()}</td>
+                          <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: '600' }}>{gAmt > 0 ? formatINR(gAmt) : '-'}</td>
+                          <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1', fontWeight: '600' }}>{tAmt > 0 ? formatINR(tAmt) : '-'}</td>
+                          <td style={{ padding: '9px 10px', textAlign: 'right', color: '#b45309', fontWeight: '600' }}>{dAmt > 0 ? formatINR(dAmt) : '-'}</td>
+                          <td style={{ padding: '9px 10px', textAlign: 'right', color: '#15803d', fontWeight: '700', whiteSpace: 'nowrap' }}>
                             {dr > 0 ? `+${symbol} ${formatINR(dr)}` : '-'}
                           </td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', color: '#dc2626', fontWeight: '700' }}>
+                          <td style={{ padding: '9px 10px', textAlign: 'right', color: '#dc2626', fontWeight: '700', whiteSpace: 'nowrap' }}>
                             {cr > 0 ? `-${symbol} ${formatINR(cr)}` : '-'}
                           </td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', fontWeight: '800', color: bal >= 0 ? '#15803d' : '#dc2626' }}>
+                          <td style={{ padding: '9px 10px', textAlign: 'right', fontWeight: '800', whiteSpace: 'nowrap', color: bal >= 0 ? '#15803d' : '#dc2626' }}>
                             {bal >= 0 ? '+' : '-'}{symbol} {formatINR(bal)} {bal >= 0 ? 'Dr' : 'Cr'}
                           </td>
                         </tr>
@@ -1135,175 +1339,10 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                     });
                   }
 
-                  const groups: {
-                    vKey: string;
-                    posting_date: string;
-                    voucher_type: string;
-                    voucher_no: string;
-                    party: string;
-                    rows: typeof displayedGlEntries;
-                    primaryDr: number;
-                    primaryCr: number;
-                    netAmt: number;
-                    taxAmt: number;
-                    closingBal: number;
-                    summaryText: string;
-                  }[] = [];
-                  const gMap = new Map<string, (typeof groups)[number]>();
-
-                  for (const r of displayedGlEntries) {
-                    const vKey = `${r.posting_date}|${r.voucher_type}|${r.voucher_no}|${r.party || ''}|${(r as any).division_name || (r as any).business_unit || r.id || ''}`;
-                    let grp = gMap.get(vKey);
-                    if (!grp) {
-                      grp = {
-                        vKey,
-                        posting_date: r.posting_date,
-                        voucher_type: r.voucher_type,
-                        voucher_no: r.voucher_no,
-                        party: r.party || '-',
-                        rows: [],
-                        primaryDr: 0,
-                        primaryCr: 0,
-                        netAmt: 0,
-                        taxAmt: 0,
-                        closingBal: Number(r.balance || 0),
-                        summaryText: '',
-                      };
-                      gMap.set(vKey, grp);
-                      groups.push(grp);
-                    }
-                    grp.rows.push(r);
-                  }
-
-                  const extractDocTax = (doc: any) => {
-                    const total = Number(doc.grand_total ?? doc.total_amount ?? 0);
-                    let net = Number(doc.net_total ?? doc.amount ?? doc.net_amount ?? 0);
-                    let tax = Number(doc.tax_amount ?? 0);
-                    if (net <= 0 && total > 0 && tax > 0) net = Number((total - tax).toFixed(2));
-                    if (tax <= 0 && total > 0 && net > 0) tax = Number((total - net).toFixed(2));
-                    return { net, tax, total };
-                  };
-
-                  const salesTaxMap = new Map<string, { net: number; tax: number; total: number }>();
-                  const salesFallbackMap = new Map<string, { net: number; tax: number; total: number }>();
-                  invoices.forEach((inv) => {
-                    const parsed = extractDocTax(inv);
-                    const k = String(inv.invoice_number || '').replace(/^#/, '').trim().toLowerCase();
-                    if (k) salesTaxMap.set(k, parsed);
-                    const fb = `${String(inv.customer_name || '').trim().toLowerCase()}|${inv.posting_date}|${parsed.total.toFixed(2)}`;
-                    salesFallbackMap.set(fb, parsed);
-                  });
-
-                  const purchTaxMap = new Map<string, { net: number; tax: number; total: number }>();
-                  const purchFallbackMap = new Map<string, { net: number; tax: number; total: number }>();
-                  purchases.forEach((pur) => {
-                    const parsed = extractDocTax(pur);
-                    const k = String(pur.bill_number || '').replace(/^#/, '').trim().toLowerCase();
-                    if (k) purchTaxMap.set(k, parsed);
-                    const fb = `${String(pur.supplier_name || '').trim().toLowerCase()}|${pur.posting_date}|${parsed.total.toFixed(2)}`;
-                    purchFallbackMap.set(fb, parsed);
-                  });
-
-                  for (const grp of groups) {
-                    const partyLine = grp.rows.find((x) => ['debtors', 'creditors'].includes((x.account || '').toLowerCase()));
-                    const gstLine = grp.rows.find((x) => (x.account || '').toLowerCase().includes('gst'));
-                    const baseLine = grp.rows.find((x) => ['sales income', 'purchases'].includes((x.account || '').toLowerCase()));
-                    let taxVal = gstLine ? (Number(gstLine.debit || 0) + Number(gstLine.credit || 0)) : 0;
-                    let netVal = baseLine ? (Number(baseLine.debit || 0) + Number(baseLine.credit || 0)) : 0;
-
-                    const vNoKey = String(grp.voucher_no || '').replace(/^#/, '').trim().toLowerCase();
-                    const vTypeLower = String(grp.voucher_type || '').toLowerCase();
-                    const amtForFb = Number(grp.rows.reduce((s, x) => s + Number(x.debit || 0) + Number(x.credit || 0), 0)).toFixed(2);
-                    const fbKey = `${String(grp.party || '').trim().toLowerCase()}|${grp.posting_date}|${amtForFb}`;
-                    const matchedDoc = vTypeLower.includes('sales')
-                      ? (salesTaxMap.get(vNoKey) || salesFallbackMap.get(fbKey))
-                      : vTypeLower.includes('purchase')
-                        ? (purchTaxMap.get(vNoKey) || purchFallbackMap.get(fbKey))
-                        : (salesTaxMap.get(vNoKey) || purchTaxMap.get(vNoKey) || salesFallbackMap.get(fbKey) || purchFallbackMap.get(fbKey));
-
-                    const rowGross = grp.primaryDr > 0 ? grp.primaryDr : grp.primaryCr;
-                    if ((taxVal <= 0 || netVal <= 0) && matchedDoc && (matchedDoc.total <= 0 || Math.abs(matchedDoc.total - rowGross) < 1)) {
-                      if (matchedDoc.net > 0 && matchedDoc.tax > 0) {
-                        netVal = matchedDoc.net;
-                        taxVal = matchedDoc.tax;
-                      } else if (matchedDoc.total > 0) {
-                        // Fallback when only grand_total is present on invoice doc
-                        const gross = matchedDoc.total;
-                        netVal = Number((gross / 1.18).toFixed(2));
-                        taxVal = Number((gross - netVal).toFixed(2));
-                      }
-                    }
-
-                    // Secondary match by invoice_number substring inside voucher_no or remarks
-                    if ((taxVal <= 0 || netVal <= 0) && (vTypeLower.includes('sales') || vTypeLower.includes('purchase') || vTypeLower.includes('note'))) {
-                      const rawStr = `${grp.voucher_no} ${grp.rows[0]?.remarks || ''}`.toLowerCase();
-                      const pool = vTypeLower.includes('purchase') ? Array.from(purchTaxMap.entries()) : Array.from(salesTaxMap.entries());
-                      const subMatch = pool.find(([docNo]) => docNo.length >= 3 && rawStr.includes(docNo));
-                      if (subMatch && subMatch[1].total > 0) {
-                        const d = subMatch[1];
-                        netVal = d.net > 0 ? d.net : Number((d.total / 1.18).toFixed(2));
-                        taxVal = d.tax > 0 ? d.tax : Number((d.total - netVal).toFixed(2));
-                      }
-                    }
-                    grp.taxAmt = taxVal;
-                    grp.netAmt = netVal;
-
-                    const salaryPayableLine = grp.rows.find(
-                      (x) => String(x.account || '').trim().toLowerCase() === 'salaries payable'
-                    );
-                    if (salaryPayableLine) {
-                      grp.primaryDr = Number(salaryPayableLine.debit || 0);
-                      grp.primaryCr = Number(salaryPayableLine.credit || 0);
-                      grp.summaryText = `${salaryPayableLine.account} — ${formatSalaryGlParticulars(salaryPayableLine)}`;
-                    } else if (partyLine && grp.rows.length > 1) {
-                      grp.primaryDr = Number(partyLine.debit || 0);
-                      grp.primaryCr = Number(partyLine.credit || 0);
-                      grp.summaryText = partyLine.remarks || `${grp.voucher_type} #${grp.voucher_no}`;
-                    } else {
-                      grp.primaryDr = grp.rows.reduce((s, x) => s + Number(x.debit || 0), 0);
-                      grp.primaryCr = grp.rows.reduce((s, x) => s + Number(x.credit || 0), 0);
-                      const firstRem = grp.rows.find((x) => x.remarks)?.remarks || grp.rows[0]?.account || '';
-                      grp.summaryText = grp.rows.length > 1 ? `${firstRem} (${grp.rows.length} lines)` : firstRem;
-                    }
-
-                    // Guaranteed fallback for Sales/Purchase/Credit/Debit vouchers when backend only returns Debtors/Creditors line
-                    if ((netVal <= 0 || taxVal <= 0) && (vTypeLower.includes('sales') || vTypeLower.includes('purchase') || vTypeLower.includes('note'))) {
-                      const grossAmt = grp.primaryDr > 0 ? grp.primaryDr : grp.primaryCr;
-                      if (grossAmt > 0) {
-                        netVal = Number((grossAmt / 1.18).toFixed(2));
-                        taxVal = Number((grossAmt - netVal).toFixed(2));
-                        grp.netAmt = netVal;
-                        grp.taxAmt = taxVal;
-                      }
-                    }
-
-                    if (grp.rows.length === 1 && netVal > 0 && taxVal > 0) {
-                      const isSale = grp.primaryDr > 0;
-                      grp.rows = [
-                        ...grp.rows,
-                        {
-                          ...grp.rows[0],
-                          account: vTypeLower.includes('credit note') ? 'Sales Return (Taxable)' : vTypeLower.includes('debit note') ? 'Purchase Return (Taxable)' : isSale ? 'Sales Income (Taxable)' : 'Purchases (Taxable)',
-                          remarks: 'Net Taxable Value',
-                          debit: isSale ? netVal : 0,
-                          credit: isSale ? 0 : netVal,
-                        },
-                        {
-                          ...grp.rows[0],
-                          account: (vTypeLower.includes('credit note') || isSale) ? 'Output GST' : 'Input GST',
-                          remarks: 'GST Amount',
-                          debit: isSale ? taxVal : 0,
-                          credit: isSale ? 0 : taxVal,
-                        },
-                      ];
-                    }
-                  }
-
-                  return groups.map((grp) => {
+                  return statementResult.groups.map((grp) => {
                     const isOpen = Boolean(expandedVouchers[grp.vKey]);
                     const hasMultiple = grp.rows.length > 1;
-                    const isPartyGrossRow = grp.rows.some((x) => ['debtors', 'creditors'].includes((x.account || '').trim().toLowerCase()));
-                    const hasTaxSplit = isPartyGrossRow && grp.taxAmt > 0 && grp.netAmt > 0;
+                    const pStat = grp.paymentStatus || 'POSTED';
                     return (
                       <>
                         <tr
@@ -1315,11 +1354,11 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                             cursor: hasMultiple ? 'pointer' : 'default',
                           }}
                         >
-                          <td style={{ padding: '10px 10px', fontWeight: '800', color: '#0f766e' }}>
+                          <td style={{ padding: '10px 8px', fontWeight: '800', color: '#0f766e' }}>
                             {hasMultiple ? (isOpen ? '▼' : '▶') : '•'}
                           </td>
                           <td style={{ padding: '10px 10px', whiteSpace: 'nowrap', fontWeight: '600' }}>{grp.posting_date}</td>
-                          <td style={{ padding: '10px 10px' }}>
+                          <td style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>
                             <button
                               type="button"
                               title="Click to open & edit voucher"
@@ -1327,45 +1366,64 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                                 event.stopPropagation();
                                 onNavigateToVoucher(String(grp.voucher_no || ''), String(grp.voucher_type || ''), grp.rows[0]);
                               }}
-                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '3px 8px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}
+                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '3px 10px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-block' }}
                             >
                               {grp.voucher_type} #{String(grp.voucher_no || '').replace(/^#/, '')}
                             </button>
                           </td>
+                          <td style={{ padding: '10px 8px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                            <span style={{
+                              padding: '2px 8px',
+                              borderRadius: '999px',
+                              fontSize: '10.5px',
+                              fontWeight: '800',
+                              background: pStat === 'PAID' ? '#dcfce7' : pStat === 'UNPAID' ? '#fee2e2' : pStat === 'PARTIAL' ? '#fef3c7' : '#f1f5f9',
+                              color: pStat === 'PAID' ? '#15803d' : pStat === 'UNPAID' ? '#b91c1c' : pStat === 'PARTIAL' ? '#b45309' : '#475569',
+                            }}>
+                              {pStat}
+                            </span>
+                          </td>
                           <td style={{ padding: '10px 10px', color: '#334155' }}>
-                            {(() => { const salaryLine = grp.rows.find((row) => String(row.account || '').trim().toLowerCase() === 'salaries payable'); const summaryRow = salaryLine || grp.rows[0]; const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit({ ...summaryRow, remarks: grp.summaryText }); return (<><div style={{ fontWeight: '600' }}>{cleanRemarks}</div>{unitLabel && <span style={{ display: 'inline-block', marginTop: '3px', background: '#e0f2fe', color: '#0369a1', fontSize: '10.5px', fontWeight: '700', padding: '1px 7px', borderRadius: '999px' }}>Unit: {unitLabel}</span>}</>); })()}
-                            {hasTaxSplit && (
-                              <div style={{ fontSize: '11px', color: '#0369a1', fontWeight: '700', marginTop: '2px' }}>
-                                Net {symbol}{formatINR(grp.netAmt)} + GST {symbol}{formatINR(grp.taxAmt)} = {symbol}{formatINR(grp.netAmt + grp.taxAmt)}
-                              </div>
-                            )}
+                            <div style={{ fontWeight: '600' }}>{grp.summaryText}</div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginTop: '3px' }}>
+                              {grp.party && grp.party !== '-' && (
+                                <span style={{ fontSize: '11px', color: '#475569', fontWeight: '600' }}>{grp.party}</span>
+                              )}
+                              {grp.unitLabel && (
+                                <span style={{ display: 'inline-block', background: '#e0f2fe', color: '#0369a1', fontSize: '10.5px', fontWeight: '700', padding: '1px 7px', borderRadius: '999px' }}>
+                                  Unit: {grp.unitLabel}
+                                </span>
+                              )}
+                            </div>
                           </td>
-                          <td style={{ padding: '10px 10px', fontWeight: '600' }}>{grp.party}</td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', color: '#15803d', fontWeight: '700' }}>
-                            {grp.primaryDr > 0 ? (
+                          <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: '600', whiteSpace: 'nowrap', color: '#0f172a' }}>
+                            {grp.grossAmt > 0 ? `${symbol} ${formatINR(grp.grossAmt)}` : '-'}
+                          </td>
+                          <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1', fontWeight: '600' }}>
+                            {grp.taxAmt > 0 ? (
                               <>
-                                <div>+{symbol} {formatINR(grp.primaryDr)}</div>
-                                {hasTaxSplit && (
-                                  <div style={{ fontSize: '10.5px', color: '#64748b', fontWeight: '600' }}>
-                                    Net {formatINR(grp.netAmt)} + Tax {formatINR(grp.taxAmt)}
-                                  </div>
+                                <div>{symbol} {formatINR(grp.taxAmt)}</div>
+                                {grp.taxLabel && <div style={{ fontSize: '10px', color: '#64748b' }}>{grp.taxLabel}</div>}
+                              </>
+                            ) : '-'}
+                          </td>
+                          <td style={{ padding: '10px 10px', textAlign: 'right', color: '#b45309', fontWeight: '600' }}>
+                            {grp.deductionAmt > 0 ? (
+                              <>
+                                <div style={{ whiteSpace: 'nowrap' }}>{symbol} {formatINR(grp.deductionAmt)}</div>
+                                {grp.deductionDetails && (
+                                  <div style={{ fontSize: '10px', color: '#64748b', lineHeight: '1.25' }}>{grp.deductionDetails}</div>
                                 )}
                               </>
                             ) : '-'}
                           </td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', color: '#dc2626', fontWeight: '700' }}>
-                            {grp.primaryCr > 0 ? (
-                              <>
-                                <div>-{symbol} {formatINR(grp.primaryCr)}</div>
-                                {hasTaxSplit && (
-                                  <div style={{ fontSize: '10.5px', color: '#64748b', fontWeight: '600' }}>
-                                    Net {formatINR(grp.netAmt)} + Tax {formatINR(grp.taxAmt)}
-                                  </div>
-                                )}
-                              </>
-                            ) : '-'}
+                          <td style={{ padding: '10px 10px', textAlign: 'right', color: '#15803d', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                            {grp.primaryDr > 0 ? `+${symbol} ${formatINR(grp.primaryDr)}` : '-'}
                           </td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: '800', color: grp.closingBal >= 0 ? '#15803d' : '#dc2626' }}>
+                          <td style={{ padding: '10px 10px', textAlign: 'right', color: '#dc2626', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                            {grp.primaryCr > 0 ? `-${symbol} ${formatINR(grp.primaryCr)}` : '-'}
+                          </td>
+                          <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: '800', whiteSpace: 'nowrap', color: grp.closingBal >= 0 ? '#15803d' : '#dc2626' }}>
                             {grp.closingBal >= 0 ? '+' : '-'}{symbol} {formatINR(grp.closingBal)} {grp.closingBal >= 0 ? 'Dr' : 'Cr'}
                           </td>
                         </tr>
@@ -1373,16 +1431,19 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                           const sDr = Number(sub.debit || 0);
                           const sCr = Number(sub.credit || 0);
                           return (
-                            <tr key={`${grp.vKey}_sub_${sIdx}`} style={{ background: '#f8fafc', borderBottom: '1px solid #f1f5f9', fontSize: '12px', color: '#475569' }}>
-                              <td style={{ padding: '7px 10px' }}></td>
-                              <td style={{ padding: '7px 10px' }}>↳ Split</td>
+                            <tr key={`${grp.vKey}_sub_${sIdx}`} style={{ background: '#f8fafc', borderBottom: '1px solid #f1f5f9', fontSize: '11.5px', color: '#475569' }}>
+                              <td style={{ padding: '7px 8px' }}></td>
+                              <td style={{ padding: '7px 10px', whiteSpace: 'nowrap' }}>↳ Split</td>
                               <td style={{ padding: '7px 10px', fontWeight: '600' }}>{sub.account}</td>
+                              <td style={{ padding: '7px 8px' }}></td>
                               <td style={{ padding: '7px 10px' }}>{sub.remarks || '-'}</td>
-                              <td style={{ padding: '7px 10px' }}>{sub.party || '-'}</td>
-                              <td style={{ padding: '7px 10px', textAlign: 'right', color: '#15803d', fontWeight: '600' }}>
+                              <td style={{ padding: '7px 10px', textAlign: 'right' }}>—</td>
+                              <td style={{ padding: '7px 10px', textAlign: 'right' }}>—</td>
+                              <td style={{ padding: '7px 10px', textAlign: 'right' }}>—</td>
+                              <td style={{ padding: '7px 10px', textAlign: 'right', color: '#15803d', fontWeight: '600', whiteSpace: 'nowrap' }}>
                                 {sDr > 0 ? `+${symbol} ${formatINR(sDr)}` : '-'}
                               </td>
-                              <td style={{ padding: '7px 10px', textAlign: 'right', color: '#dc2626', fontWeight: '600' }}>
+                              <td style={{ padding: '7px 10px', textAlign: 'right', color: '#dc2626', fontWeight: '600', whiteSpace: 'nowrap' }}>
                                 {sCr > 0 ? `-${symbol} ${formatINR(sCr)}` : '-'}
                               </td>
                               <td style={{ padding: '7px 10px', textAlign: 'right', color: '#94a3b8' }}>—</td>
@@ -1394,6 +1455,33 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                   });
                 })()}
               </tbody>
+              {displayedGlEntries.length > 0 && (
+                <tfoot>
+                  <tr style={{ background: '#f8fafc', borderTop: '2px solid #94a3b8', fontWeight: '800', fontSize: '12.5px', color: '#0f172a' }}>
+                    <td colSpan={5} style={{ padding: '11px 10px', textAlign: 'right' }}>
+                      TOTAL ({statementResult.groups.length} Vouchers):
+                    </td>
+                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      {symbol} {formatINR(effectiveGross)}
+                    </td>
+                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1' }}>
+                      {symbol} {formatINR(effectiveTax)}
+                    </td>
+                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#b45309' }}>
+                      {symbol} {formatINR(effectiveDeduction)}
+                    </td>
+                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#15803d' }}>
+                      +{symbol} {formatINR(effectiveDebit)}
+                    </td>
+                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#dc2626' }}>
+                      -{symbol} {formatINR(effectiveCredit)}
+                    </td>
+                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: effectiveClosing >= 0 ? '#15803d' : '#dc2626' }}>
+                      {effectiveClosing >= 0 ? '+' : '-'}{symbol} {formatINR(effectiveClosing)} {effectiveClosing >= 0 ? 'Dr' : 'Cr'}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
         </div>

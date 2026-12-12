@@ -74,7 +74,7 @@ def _salary_treasury_split(request_obj, transfer_amount):
 
 
 @transaction.atomic
-def sync_salary_request_gl(request_obj, include_payout=False, payout_bank_account=None):
+def sync_salary_request_gl(request_obj, include_payout=False, payout_bank_account=None, worker_indices=None):
     if request_obj.request_type != 'SALARY' or request_obj.status == 'REJECTED':
         return 0
 
@@ -91,21 +91,27 @@ def sync_salary_request_gl(request_obj, include_payout=False, payout_bank_accoun
         is_cancelled=False,
     ).update(is_cancelled=True)
 
-    should_post_payout = include_payout
-    has_accrual = GLEntry.objects.filter(
-        company=company,
-        voucher_no=request_obj.request_no,
-        voucher_type='Salary Sheet',
-        is_cancelled=False,
-    ).exists()
-    has_payout = GLEntry.objects.filter(
-        company=company,
-        voucher_no=request_obj.request_no,
-        voucher_type='Salary Payout',
-        is_cancelled=False,
-    ).exists()
-    if has_accrual and (not should_post_payout or has_payout):
-        return 0
+    selected_set = set(int(i) for i in worker_indices) if worker_indices is not None else None
+    existing_accrual_parties = {
+        str(p or '').strip().lower()
+        for p in GLEntry.objects.filter(
+            company=company,
+            voucher_no=request_obj.request_no,
+            voucher_type='Salary Sheet',
+            is_cancelled=False,
+        ).values_list('party', flat=True)
+        if str(p or '').strip()
+    }
+    existing_payout_parties = {
+        str(p or '').strip().lower()
+        for p in GLEntry.objects.filter(
+            company=company,
+            voucher_no=request_obj.request_no,
+            voucher_type='Salary Payout',
+            is_cancelled=False,
+        ).values_list('party', flat=True)
+        if str(p or '').strip()
+    }
 
     posting_date = request_obj.posting_date or timezone.now().date()
     bank_account = payout_bank_account or CompanyBankAccount.objects.filter(
@@ -118,8 +124,6 @@ def sync_salary_request_gl(request_obj, include_payout=False, payout_bank_accoun
         amount_debit = Decimal(str(debit or 0)).quantize(Decimal('0.01'))
         amount_credit = Decimal(str(credit or 0)).quantize(Decimal('0.01'))
         if amount_debit == 0 and amount_credit == 0:
-            return
-        if has_accrual:
             return
         rows.append(GLEntry(
             company=company,
@@ -138,14 +142,17 @@ def sync_salary_request_gl(request_obj, include_payout=False, payout_bank_accoun
 
     total_debit = Decimal('0.00')
     total_credit = Decimal('0.00')
-    normalized_items = []
-    for item in line_items:
+    payout_items = []
+    for idx, item in enumerate(line_items):
+        if selected_set is not None and idx not in selected_set:
+            continue
         worker_name = str(
             item.get('worker_name') or item.get('employee_name') or
             item.get('payee_name') or item.get('item_name') or item.get('name') or ''
         ).strip()
         if not worker_name:
             continue
+        worker_key = worker_name.lower()
 
         pf = Decimal(str(item.get('pf') or item.get('pf_deduction') or 0)).quantize(Decimal('0.01'))
         pt = Decimal(str(item.get('pt') or item.get('pt_deduction') or 0)).quantize(Decimal('0.01'))
@@ -178,25 +185,28 @@ def sync_salary_request_gl(request_obj, include_payout=False, payout_bank_accoun
             f"{request_obj.title} • Net {company.currency_symbol}{net:,.2f} • {payout_description}"
         )
 
-        add_entry('Salaries & Wages', worker_name, gross, 0, detail, 'Salary Payable')
-        add_entry('Salaries Payable', worker_name, 0, net, salary_summary, 'Salaries & Wages')
-        add_entry('PF Payable', worker_name, 0, pf, detail, 'Salaries & Wages')
-        add_entry('PT Payable', worker_name, 0, pt, detail, 'Salaries & Wages')
-        add_entry('ESI Payable', worker_name, 0, esi, detail, 'Salaries & Wages')
-        add_entry('Worker Advances', worker_name, 0, advance, detail, 'Salaries & Wages')
-        add_entry('Other Payroll Deductions Payable', worker_name, 0, other, detail, 'Salaries & Wages')
-        total_debit += gross
-        total_credit += net + pf + pt + esi + advance + other
-        normalized_items.append((worker_name, net, payout_mode, account_details, payout_label))
+        if worker_key not in existing_accrual_parties:
+            add_entry('Salaries & Wages', worker_name, gross, 0, detail, 'Salary Payable')
+            add_entry('Salaries Payable', worker_name, 0, net, salary_summary, 'Salaries & Wages')
+            add_entry('PF Payable', worker_name, 0, pf, detail, 'Salaries & Wages')
+            add_entry('PT Payable', worker_name, 0, pt, detail, 'Salaries & Wages')
+            add_entry('ESI Payable', worker_name, 0, esi, detail, 'Salaries & Wages')
+            add_entry('Worker Advances', worker_name, 0, advance, detail, 'Salaries & Wages')
+            add_entry('Other Payroll Deductions Payable', worker_name, 0, other, detail, 'Salaries & Wages')
+            total_debit += gross
+            total_credit += net + pf + pt + esi + advance + other
+            existing_accrual_parties.add(worker_key)
 
-    if not normalized_items:
-        return 0
+        if include_payout and worker_key not in existing_payout_parties:
+            payout_items.append((worker_name, net, payout_mode, account_details, payout_label))
+            existing_payout_parties.add(worker_key)
+
     if total_debit != total_credit:
         raise ValueError(f'Salary Sheet {request_obj.request_no} does not balance: debit {total_debit}, credit {total_credit}.')
 
-    if should_post_payout and not has_payout:
+    if include_payout and payout_items:
         payout_date = timezone.now().date()
-        for worker_name, net, payout_mode, account_details, payout_label in normalized_items:
+        for worker_name, net, payout_mode, account_details, payout_label in payout_items:
             if net <= 0:
                 continue
             payout_ledger = 'Unit Petty Cash' if payout_mode == 'CASH' else bank_ledger
@@ -226,6 +236,8 @@ def sync_salary_request_gl(request_obj, include_payout=False, payout_bank_accoun
                     remarks=remarks,
                 ))
 
+    if not rows:
+        return 0
     GLEntry.objects.bulk_create(rows)
     return len(rows)
 
@@ -373,9 +385,7 @@ class UnitPettyCashAPIView(APIView):
                 )
 
         if txn_type == 'BANK_WITHDRAWAL' and bank_obj:
-            from django.db.models import Sum
-            agg = GLEntry.objects.filter(company=comp, account=bank_ledger).aggregate(dr=Sum('debit'), cr=Sum('credit'))
-            avail_bal = (agg['dr'] or Decimal('0.00')) - (agg['cr'] or Decimal('0.00'))
+            avail_bal = bank_obj.get_available_balance()
             if avail_bal < amt:
                 return Response(
                     {'error': f"Insufficient bank balance in {bank_obj.account_name}. Available: {avail_bal:.2f}, Requested: {amt:.2f}"},
@@ -675,10 +685,6 @@ class DepartmentRequestListCreateAPIView(APIView):
         if not comp:
             return Response([])
         u = resolve_active_unit(request, comp)
-        qs = DepartmentRequest.objects.filter(company=comp).select_related('from_unit', 'to_unit')
-        if u and u.unit_type != 'HO':
-            qs = qs.filter(Q(from_unit=u) | Q(to_unit=u))
-
         caller = jwt_user(request)
         viewer_role = 'ADMIN'
         if caller and not caller.is_superuser:
@@ -687,11 +693,77 @@ class DepartmentRequestListCreateAPIView(APIView):
         elif request.headers.get('X-User-Role'):
             viewer_role = request.headers.get('X-User-Role')
 
+        viewer_role_norm = str(viewer_role or '').strip().upper().replace(' ', '_')
+        is_global_reviewer = viewer_role_norm in (
+            'ADMIN', 'OWNER', 'SUPERADMIN', 'GM', 'CEO', 'CA',
+            'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTANT', 'ACCOUNTS_&_TREASURY',
+        )
+
+        qs = DepartmentRequest.objects.filter(company=comp).select_related('from_unit', 'to_unit')
+        if u and u.unit_type != 'HO' and not (is_global_reviewer and request.GET.get('scope') == 'notifications'):
+            qs = qs.filter(Q(from_unit=u) | Q(to_unit=u))
+
+        req_list = list(qs)
+        salary_req_nos = [r.request_no for r in req_list if r.request_type == 'SALARY']
+        paid_parties_by_req = {}
+        if salary_req_nos:
+            for vno, party in GLEntry.objects.filter(
+                company=comp,
+                voucher_type='Salary Payout',
+                voucher_no__in=salary_req_nos,
+                is_cancelled=False,
+            ).values_list('voucher_no', 'party'):
+                p_clean = str(party or '').strip().lower()
+                if p_clean:
+                    paid_parties_by_req.setdefault(vno, set()).add(p_clean)
+
         rows = []
-        for r in qs:
+        for r in req_list:
             is_orig = bool(u and r.from_unit_id == u.id)
             show_app = _can_see_approver_identity(viewer_role, r.approved_by_role, is_originating_dept=is_orig)
             split = _salary_treasury_split(r, r.amount)
+            raw_items = r.line_items or []
+            paid_parties = paid_parties_by_req.get(r.request_no, set())
+            enriched_items = []
+            paid_workers_count = 0
+            total_workers_count = 0
+            paid_amount = Decimal('0.00')
+            unpaid_amount = Decimal('0.00')
+            unpaid_bank_amount = Decimal('0.00')
+            unpaid_cash_amount = Decimal('0.00')
+
+            for idx, li in enumerate(raw_items):
+                if not isinstance(li, dict):
+                    enriched_items.append(li)
+                    continue
+                item_copy = dict(li)
+                if r.request_type == 'SALARY':
+                    w_name = str(
+                        li.get('worker_name') or li.get('employee_name') or
+                        li.get('payee_name') or li.get('item_name') or li.get('name') or ''
+                    ).strip()
+                    amt = Decimal(str(li.get('amount') or li.get('net_amount') or li.get('net_salary') or 0)).quantize(Decimal('0.01'))
+                    is_paid = bool(
+                        li.get('is_paid')
+                        or r.status in ('COMPLETED_PAID', 'CLOSED')
+                        or (w_name and w_name.lower() in paid_parties)
+                    )
+                    item_copy['line_index'] = idx
+                    item_copy['is_paid'] = is_paid
+                    if w_name:
+                        total_workers_count += 1
+                        if is_paid:
+                            paid_workers_count += 1
+                            paid_amount += amt
+                        else:
+                            unpaid_amount += amt
+                            p_mode = str(li.get('payout_mode') or li.get('payment_mode') or 'BANK').strip().upper()
+                            if p_mode == 'CASH':
+                                unpaid_cash_amount += amt
+                            else:
+                                unpaid_bank_amount += amt
+                enriched_items.append(item_copy)
+
             rows.append({
                 'id': r.id,
                 'request_no': r.request_no,
@@ -703,7 +775,7 @@ class DepartmentRequestListCreateAPIView(APIView):
                 'request_type': r.request_type,
                 'title': r.title,
                 'details': r.details,
-                'line_items': r.line_items or [],
+                'line_items': enriched_items,
                 'amount': float(r.amount),
                 'status': r.status,
                 'current_approver_role': r.current_approver_role,
@@ -715,10 +787,17 @@ class DepartmentRequestListCreateAPIView(APIView):
                 'gl_posted': r.gl_posted,
                 'requested_by': r.requested_by,
                 'resolved_by': r.resolved_by,
+                'resolved_at': r.updated_at.strftime('%Y-%m-%d %H:%M') if r.updated_at else '',
                 'resolution_note': r.resolution_note,
                 'worker_bank_payout': float(split['worker_bank_payout']),
                 'unit_cash_withdrawal': float(split['unit_cash_withdrawal']),
                 'surplus_unit_bank_balance': float(split['surplus_unit_bank_balance']),
+                'paid_workers_count': paid_workers_count,
+                'total_workers_count': total_workers_count,
+                'paid_amount': float(paid_amount),
+                'unpaid_amount': float(unpaid_amount),
+                'unpaid_bank_amount': float(unpaid_bank_amount),
+                'unpaid_cash_amount': float(unpaid_cash_amount),
             })
         return Response(rows)
 
@@ -868,44 +947,81 @@ class DepartmentRequestResolveAPIView(APIView):
         caller_role = str((caller_prof.role if caller_prof else '') or request.headers.get('X-User-Role') or 'ADMIN').strip().upper().replace(' ', '_')
         if caller and caller.is_superuser:
             caller_role = 'ADMIN'
-        actor_name = (request.data.get('resolved_by') or (caller.get_full_name() or caller.username if caller else '') or request.headers.get('X-Username') or 'Authorized User').strip()
+        actor_name = (
+            (caller.get_full_name() or caller.username if caller else '')
+            or request.data.get('resolved_by')
+            or request.headers.get('X-Username')
+            or 'Authorized User'
+        ).strip()
 
         action = (request.data.get('action') or 'PAY_AND_POST').upper()
         note = (request.data.get('resolution_note') or '').strip()
 
         if action == 'PAY_SALARY':
-            if caller_role not in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTS_&_TREASURY'):
+            if caller_role not in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTANT', 'ACCOUNTS_&_TREASURY'):
                 return Response({'error': 'Only Accounts Department or Owner/CA can pay salary sheets.'}, status=status.HTTP_403_FORBIDDEN)
             if req_obj.request_type != 'SALARY':
                 return Response({'error': 'Pay is available only for Salary Sheets.'}, status=status.HTTP_400_BAD_REQUEST)
             if req_obj.status != 'APPROVED':
                 return Response({'error': 'Salary Sheet must be approved before payment.'}, status=status.HTTP_400_BAD_REQUEST)
-            if GLEntry.objects.filter(
-                company=comp,
-                voucher_no=req_obj.request_no,
-                voucher_type='Salary Payout',
-                is_cancelled=False,
-            ).exists():
-                return Response({'error': 'This Salary Sheet has already been paid.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            line_items = req_obj.line_items or []
+            line_items = [dict(item) if isinstance(item, dict) else item for item in (req_obj.line_items or [])]
+            existing_paid_parties = {
+                str(p or '').strip().lower()
+                for p in GLEntry.objects.filter(
+                    company=comp,
+                    voucher_no=req_obj.request_no,
+                    voucher_type='Salary Payout',
+                    is_cancelled=False,
+                ).values_list('party', flat=True)
+                if str(p or '').strip()
+            }
+
+            raw_indices = request.data.get('worker_indices')
+            if raw_indices is None and request.data.get('worker_index') is not None:
+                raw_indices = [request.data.get('worker_index')]
+            requested_indices = None
+            if raw_indices is not None:
+                try:
+                    requested_indices = {int(x) for x in raw_indices}
+                except (TypeError, ValueError):
+                    return Response({'error': 'Invalid worker_indices parameter.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            selected_indices = []
             cash_total = Decimal('0.00')
             bank_total = Decimal('0.00')
-            for item in line_items:
+            any_unpaid_before = False
+            for idx, item in enumerate(line_items):
+                if not isinstance(item, dict):
+                    continue
                 worker_name = str(
                     item.get('worker_name') or item.get('employee_name') or
                     item.get('payee_name') or item.get('item_name') or item.get('name') or ''
                 ).strip()
                 if not worker_name:
                     continue
+                is_already_paid = bool(item.get('is_paid')) or (worker_name.lower() in existing_paid_parties)
+                if not is_already_paid:
+                    any_unpaid_before = True
+                if requested_indices is not None and idx not in requested_indices:
+                    continue
+                if is_already_paid:
+                    continue
                 net = Decimal(str(item.get('amount') or item.get('net_amount') or item.get('net_salary') or 0)).quantize(Decimal('0.01'))
                 if net < 0:
                     return Response({'error': 'Salary payout amounts cannot be negative.'}, status=status.HTTP_400_BAD_REQUEST)
+                selected_indices.append(idx)
                 payout_mode = str(item.get('payout_mode') or item.get('payment_mode') or 'BANK').strip().upper()
                 if payout_mode == 'CASH':
                     cash_total += net
                 else:
                     bank_total += net
+
+            if not any_unpaid_before:
+                return Response({'error': 'This Salary Sheet has already been paid.'}, status=status.HTTP_400_BAD_REQUEST)
+            if not selected_indices:
+                return Response({'error': 'Selected worker(s) are already paid or invalid.'}, status=status.HTTP_400_BAD_REQUEST)
+
             cash_total = cash_total.quantize(Decimal('0.01'))
             bank_total = bank_total.quantize(Decimal('0.01'))
             if cash_total + bank_total <= 0:
@@ -945,20 +1061,7 @@ class DepartmentRequestResolveAPIView(APIView):
                         {'error': 'Select an active Unit Bank account for this division.'},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-                bank_balance = GLEntry.objects.filter(
-                    company=comp,
-                    unit=req_obj.from_unit,
-                    account=bank_obj.ledger_name,
-                    is_cancelled=False,
-                ).aggregate(
-                    debit_total=Sum('debit'),
-                    credit_total=Sum('credit'),
-                )
-                available_bank = (
-                    (bank_obj.opening_balance or Decimal('0.00')) +
-                    (bank_balance['debit_total'] or Decimal('0.00')) -
-                    (bank_balance['credit_total'] or Decimal('0.00'))
-                ).quantize(Decimal('0.01'))
+                available_bank = bank_obj.get_available_balance()
                 if available_bank < bank_total:
                     return Response(
                         {'error': 'Insufficient balance in selected Unit Bank account.'},
@@ -970,17 +1073,53 @@ class DepartmentRequestResolveAPIView(APIView):
                     req_obj,
                     include_payout=True,
                     payout_bank_account=bank_obj,
+                    worker_indices=selected_indices,
                 )
             except ValueError as exc:
                 return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-            req_obj.status = 'COMPLETED_PAID'
+
+            paid_date_str = str(timezone.now().date())
+            ref_no_val = (request.data.get('payment_ref_no') or req_obj.request_no).strip()
+            for idx in selected_indices:
+                item = line_items[idx]
+                p_mode = str(item.get('payout_mode') or item.get('payment_mode') or 'BANK').strip().upper()
+                item['is_paid'] = True
+                item['paid_date'] = paid_date_str
+                item['paid_by'] = actor_name
+                item['paid_account'] = 'Unit Petty Cash' if p_mode == 'CASH' else (bank_obj.account_name if bank_obj else 'Unit Bank')
+                item['paid_ref_no'] = ref_no_val
+
+            all_paid = True
+            paid_count = 0
+            total_payable_count = 0
+            for item in line_items:
+                if not isinstance(item, dict):
+                    continue
+                w_name = str(
+                    item.get('worker_name') or item.get('employee_name') or
+                    item.get('payee_name') or item.get('item_name') or item.get('name') or ''
+                ).strip()
+                if not w_name:
+                    continue
+                total_payable_count += 1
+                if item.get('is_paid') or w_name.lower() in existing_paid_parties:
+                    paid_count += 1
+                else:
+                    all_paid = False
+
+            req_obj.line_items = line_items
+            req_obj.status = 'COMPLETED_PAID' if all_paid else 'APPROVED'
             req_obj.resolved_by = actor_name
             req_obj.payment_mode = 'Mixed' if cash_total and bank_total else ('Cash' if cash_total else 'Bank/UPI')
-            req_obj.payment_ref_no = (request.data.get('payment_ref_no') or req_obj.request_no).strip()
+            req_obj.payment_ref_no = ref_no_val
             req_obj.gl_posted = True
-            req_obj.resolution_note = note or f"Salary paid from Unit Petty Cash and Unit Bank for {req_obj.request_no}."
+            req_obj.resolution_note = note or (
+                f"Salary paid from Unit Petty Cash and Unit Bank for {req_obj.request_no}."
+                if all_paid
+                else f"Partial salary payout: {paid_count}/{total_payable_count} workers paid for {req_obj.request_no}."
+            )
             req_obj.save(update_fields=[
-                'status', 'resolved_by', 'payment_mode', 'payment_ref_no',
+                'line_items', 'status', 'resolved_by', 'payment_mode', 'payment_ref_no',
                 'gl_posted', 'resolution_note', 'updated_at',
             ])
             return Response({
@@ -988,7 +1127,13 @@ class DepartmentRequestResolveAPIView(APIView):
                 'request_no': req_obj.request_no,
                 'status': req_obj.status,
                 'gl_posted': True,
-                'message': 'Salary paid and General Ledger posted.',
+                'paid_workers_count': paid_count,
+                'total_workers_count': total_payable_count,
+                'message': (
+                    'Salary paid and General Ledger posted.'
+                    if all_paid
+                    else f'Paid {len(selected_indices)} worker(s) ({paid_count}/{total_payable_count} paid) & posted to GL.'
+                ),
             })
 
         # Step 2: Approval by Manager / GM / CEO / CA / Owner (Enforcing Limit Ladder)
@@ -1049,7 +1194,7 @@ class DepartmentRequestResolveAPIView(APIView):
             return Response({'id': req_obj.id, 'status': req_obj.status})
 
         # Step 4 & 5: Accounts Department Executes Transaction & Auto-Posts GL Immediately
-        if caller_role not in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTS_&_TREASURY'):
+        if caller_role not in ('ADMIN', 'OWNER', 'CA', 'HEADOFFICE_(CA)', 'HEADOFFICE_CA', 'ACCOUNTS', 'ACCOUNTANT', 'ACCOUNTS_&_TREASURY'):
             return Response({'error': 'Only Accounts Department or Owner/CA can execute bank/cash payouts.'}, status=status.HTTP_403_FORBIDDEN)
 
         if req_obj.status not in ('APPROVED', 'OPEN'):
