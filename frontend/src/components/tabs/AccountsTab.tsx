@@ -21,6 +21,7 @@ import {
   buildSalaryRequestLedgerRows,
   buildStatementVoucherGroups,
   exactAccountMatch,
+  getDivisionStatementRows,
   getStaffLedgerBalance,
   isEmployeeLedgerRow,
   mergeUniqueSalaryLedgerRows,
@@ -38,6 +39,7 @@ export interface LedgerPrintPayload {
 
 interface AccountsTabProps {
   activeCompanyId?: number;
+  businessUnits?: any[];
   glEntries: GLEntryRow[];
   allPartyNames: string[];
   customers?: Customer[];
@@ -81,6 +83,7 @@ interface LedgerRowItem {
 
 export const AccountsTab: FC<AccountsTabProps> = ({
   activeCompanyId,
+  businessUnits = [],
   glEntries,
   allPartyNames,
   customers = [],
@@ -242,6 +245,23 @@ export const AccountsTab: FC<AccountsTabProps> = ({
   const formatINR = (num: number) =>
     Math.abs(num).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+  const nonHoDivisionKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const u of businessUnits || []) {
+      if (String(u?.unit_type || '').toUpperCase() === 'HO') continue;
+      const k = normalizePartyKey(u?.name);
+      if (k) keys.add(k);
+    }
+    return keys;
+  }, [businessUnits]);
+
+  const isDivisionLedgerName = (name: string): boolean => {
+    const lower = normalizePartyKey(name);
+    if (!lower || lower === 'head office' || lower === 'ho') return false;
+    if (nonHoDivisionKeys.size > 0) return nonHoDivisionKeys.has(lower);
+    return lower.includes('division') || lower.includes('branch') || lower.includes('unit');
+  };
+
   const formatGlRemarksAndUnit = (row: GLEntryRow) => {
     const rem = String(row.remarks || row.account || '');
     const unitLabel = String(
@@ -367,14 +387,36 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       payNetMap.set(pLower, prev);
     }
 
+    const divisionUnitNames = (businessUnits || [])
+      .filter((u) => Boolean(u?.name))
+      .filter((u) => directoryEntries.some((g) => normalizePartyKey((g as any).division_name || (g as any).unit_name || g.party) === normalizePartyKey(u.name)))
+      .map((u) => String(u.name).trim());
+
     const extraParties = Array.from(new Set([
       ...allPartyNames,
       ...Array.from(payWorkerNames),
       ...workerMasterNames,
+      ...divisionUnitNames,
       ...directoryEntries.map((g) => g.party).filter((p): p is string => Boolean(p && p.trim() && p !== '-')),
       ...Object.values(staffPayrollMap).map((v) => v.displayName),
       ...Array.from(payMiscNames),
     ]));
+
+    const allAccounts = Array.from(new Set([
+      'Sales Income',
+      'Purchases',
+      'Cost of Goods Sold',
+      'Output GST',
+      'Input GST',
+      'Freight & Adjustments',
+      'Direct Labour Payable',
+      'Manufacturing Overheads',
+      'Cash Account',
+      'Bank Account',
+      ...bankAccounts.map((b: any) => b.account_name ? `Bank - ${b.account_name}` : '').filter(Boolean),
+      ...directoryEntries.map((g) => g.account).filter(Boolean),
+    ]));
+    const allAccountKeys = new Set(allAccounts.map((acc) => acc.trim().toLowerCase()));
 
     for (const rawName of extraParties) {
       const name = rawName.replace(/[\s\u00A0]+/g, ' ').trim();
@@ -382,13 +424,17 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       if (!lower || seen.has(`P:${lower}`)) continue;
       seen.add(`P:${lower}`);
 
-      const rows = directoryEntries.filter((g) => normalizePartyKey(g.party) === lower);
+      const isNamedDivision = isDivisionLedgerName(name);
+      const rows = isNamedDivision
+        ? getDivisionStatementRows(directoryEntries, name)
+        : directoryEntries.filter((g) => normalizePartyKey(g.party) === lower);
       const hint = rows.map((r) => `${r.party_type || ''} ${r.account || ''} ${r.voucher_type || ''} ${r.remarks || ''}`).join(' ').toLowerCase();
       const glNet = rows.reduce((sum, row) => sum + Number(row.debit || 0) - Number(row.credit || 0), 0);
       const staffNet = getStaffLedgerBalance(rows);
       const payStat = payNetMap.get(lower) || staffPayrollMap[lower];
       const txCount = rows.length > 0 ? rows.length : (payStat?.count || 0);
       const isDivisionParty =
+        isNamedDivision ||
         rows.some((row) => String(row.party_type || '').toLowerCase().includes('division')) ||
         lower === 'head office' ||
         lower === 'ho' ||
@@ -407,6 +453,25 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           hint.includes('staff') ||
           hint.includes('employee')
         );
+
+      // Lenders (Loan Payable - <Name>) and Partners (Partner Capital - <Name> / Fixed Assets)
+      // already have dedicated Chart of Accounts ledgers; skip duplicate party entries when all
+      // their rows are covered by those accounts so balances & folder totals are never double-counted.
+      const isCoveredByDedicatedAccount =
+        !isDivisionParty &&
+        !isWorker &&
+        rows.length > 0 &&
+        rows.every((r) => {
+          const accLower = (r.account || '').trim().toLowerCase();
+          return (
+            allAccountKeys.has(accLower) &&
+            (accLower.startsWith('loan payable -') ||
+              accLower.startsWith('partner capital -') ||
+              accLower.includes('fixed asset'))
+          );
+        });
+      if (isCoveredByDedicatedAccount) continue;
+
       const net = rows.length > 0
         ? isWorker ? staffNet : glNet
         : (payStat?.net || 0);
@@ -432,18 +497,19 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           netBalance: net,
           txCount,
         });
-      } else if (isBankOrOffice) {
-        const isBank = lower.includes('bank') || lower.includes('hdfc') || lower.includes('icici') || lower.includes('kotak') || lower.includes('sbi') || lower.includes('axis');
-        const isBranch = lower.includes('head office') || lower === 'ho' || lower.includes('branch') || lower.includes('division') || lower.includes('unit');
+      } else if (isBankOrOffice || isDivisionParty) {
+        const isLenderOrLoan = hint.includes('lender') || lower.includes('loan') || hint.includes('loan payable') || hint.includes('udhari');
+        const isBank = !isLenderOrLoan && (lower.includes('bank') || lower.includes('hdfc') || lower.includes('icici') || lower.includes('kotak') || lower.includes('sbi') || lower.includes('axis'));
+        const isBranch = isDivisionParty || lower.includes('head office') || lower === 'ho' || lower.includes('branch') || lower.includes('division') || lower.includes('unit');
         items.push({
           key: `BANKCAP:${name}`,
           name,
-          underGroup: isBank ? 'Bank Accounts' : isBranch ? 'Branch / Division Account' : 'Capital Account (Partner)',
+          underGroup: isLenderOrLoan ? 'Loans (Liability)' : isBank ? 'Bank Accounts' : isBranch ? 'Branch / Division Account' : 'Capital Account (Partner)',
           folder: 'BANK_CAPITAL',
           badgeColor: '#6d28d9',
           badgeBg: '#ede9fe',
           filterType: 'PARTY',
-          gstAndInfo: isBank ? 'Bank Book & Transfers' : isBranch ? 'Head Office / Inter-Division Transfers' : 'Partner Capital & Drawings',
+          gstAndInfo: isLenderOrLoan ? 'Secured / Unsecured Loans' : isBank ? 'Bank Book & Transfers' : isBranch ? 'Head Office / Inter-Division Transfers & Unit Payments' : 'Partner Capital & Drawings',
           netBalance: net,
           txCount,
         });
@@ -463,21 +529,6 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       }
     }
 
-    const allAccounts = Array.from(new Set([
-      'Sales Income',
-      'Purchases',
-      'Cost of Goods Sold',
-      'Output GST',
-      'Input GST',
-      'Freight & Adjustments',
-      'Direct Labour Payable',
-      'Manufacturing Overheads',
-      'Cash Account',
-      'Bank Account',
-      ...bankAccounts.map((b: any) => b.account_name ? `Bank - ${b.account_name}` : '').filter(Boolean),
-      ...directoryEntries.map((g) => g.account).filter(Boolean),
-    ]));
-
     for (const acc of allAccounts) {
       const lower = acc.toLowerCase();
       if (seen.has(`A:${lower}`) || lower === 'debtors' || lower === 'creditors') continue;
@@ -486,16 +537,26 @@ export const AccountsTab: FC<AccountsTabProps> = ({
       const rows = directoryEntries.filter((g) => (g.account || '').trim().toLowerCase() === lower);
       const net = rows.reduce((sum, r) => sum + Number(r.debit || 0) - Number(r.credit || 0), 0);
 
-      const isBankOrCap = lower.includes('bank') || lower.includes('cash') || lower.includes('capital') || lower.includes('loan') || lower.includes('asset');
+      // Classify bank ledgers (e.g. "Bank - KOTAK Sales & Pur", "Bank - HDFC- Capital & Loan Account")
+      // before loan/capital/sales keywords so account name words never misroute the group.
+      const isExplicitBankAcc = lower === 'bank account' || lower.startsWith('bank -');
+      const isLoanAcc = !isExplicitBankAcc && lower.includes('loan');
+      const isCapitalAcc = !isExplicitBankAcc && (lower.includes('capital') || lower.includes('drawing'));
+      const isFixedAssetAcc = !isExplicitBankAcc && (lower.includes('fixed asset') || lower.includes('asset'));
+      const isCashAcc = !isExplicitBankAcc && lower.includes('cash');
+      const isBankAcc = isExplicitBankAcc || (!isLoanAcc && lower.includes('bank'));
+      const isBankOrCap = isBankAcc || isCashAcc || isCapitalAcc || isLoanAcc || isFixedAssetAcc;
+
       let underGroup = 'Direct / Indirect Expenses';
       let info = 'Expense Ledger';
-      if (lower.includes('sales')) { underGroup = 'Sales Accounts'; info = 'Revenue & Sales'; }
+      if (isLoanAcc) { underGroup = 'Loans (Liability)'; info = 'Secured / Unsecured Loans'; }
+      else if (isBankAcc) { underGroup = 'Bank Accounts'; info = 'Bank Book'; }
+      else if (isCashAcc) { underGroup = 'Cash-in-Hand'; info = 'Petty & Counter Cash'; }
+      else if (isCapitalAcc) { underGroup = 'Capital Account'; info = 'Owners & Partners Equity'; }
+      else if (isFixedAssetAcc) { underGroup = 'Fixed Assets'; info = 'Company & Partner Fixed Assets'; }
+      else if (lower.includes('sales')) { underGroup = 'Sales Accounts'; info = 'Revenue & Sales'; }
       else if (lower.includes('purchase')) { underGroup = 'Purchase Accounts'; info = 'Direct Purchases'; }
       else if (lower.includes('gst') || lower.includes('tds')) { underGroup = 'Duties & Taxes'; info = 'GST / Statutory Tax Ledger'; }
-      else if (lower.includes('bank')) { underGroup = 'Bank Accounts'; info = 'Bank Book'; }
-      else if (lower.includes('cash')) { underGroup = 'Cash-in-Hand'; info = 'Petty & Counter Cash'; }
-      else if (lower.includes('capital')) { underGroup = 'Capital Account'; info = 'Owners & Partners Equity'; }
-      else if (lower.includes('loan')) { underGroup = 'Loans (Liability)'; info = 'Secured / Unsecured Loans'; }
 
       items.push({
         key: `ACC:${acc}`,
@@ -512,7 +573,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     }
 
     return items;
-  }, [customers, suppliers, partyOutstanding, allPartyNames, directoryEntries, bankAccounts, payments, workerMasterNames, staffPayrollMap]);
+  }, [customers, suppliers, partyOutstanding, allPartyNames, directoryEntries, bankAccounts, payments, workerMasterNames, staffPayrollMap, businessUnits, nonHoDivisionKeys]);
 
   const folderCards = useMemo(() => {
     const calcStats = (fn: (i: LedgerRowItem) => boolean) => {
@@ -605,21 +666,39 @@ export const AccountsTab: FC<AccountsTabProps> = ({
     return true;
   }), [staffGlRows, fromDate, toDate]);
 
-  const combinedGlEntries = useMemo(
-    () => mergeUniqueSalaryLedgerRows(glEntries, datedStaffGlRows),
-    [glEntries, datedStaffGlRows],
-  );
-  const filteredRawEntries = useMemo(() => combinedGlEntries.filter((g) => {
+  const combinedGlEntries = useMemo(() => {
+    let baseEntries = glEntries;
+    if (glPartyFilter !== 'all' && isDivisionLedgerName(glPartyFilter) && allGlCache.length > 0) {
+      const seenIds = new Set(glEntries.map((g) => g.id));
+      const datedCache = allGlCache.filter((row) => {
+        if (seenIds.has(row.id)) return false;
+        const d = String(row.posting_date || '').slice(0, 10);
+        if (fromDate && d && d < fromDate) return false;
+        if (toDate && d && d > toDate) return false;
+        return true;
+      });
+      baseEntries = [...glEntries, ...datedCache];
+    }
+    return mergeUniqueSalaryLedgerRows(baseEntries, datedStaffGlRows);
+  }, [glEntries, allGlCache, glPartyFilter, fromDate, toDate, datedStaffGlRows, nonHoDivisionKeys]);
+  const filteredRawEntries = useMemo(() => {
+    let base = combinedGlEntries;
     if (glAccountFilter && glAccountFilter !== 'all') {
-      if (!exactAccountMatch(g.account || '', glAccountFilter)) return false;
+      base = base.filter((g) => exactAccountMatch(g.account || '', glAccountFilter));
     }
     if (glPartyFilter && glPartyFilter !== 'all') {
-      if (normalizePartyKey(g.party) !== normalizePartyKey(glPartyFilter)) return false;
+      if (isDivisionLedgerName(glPartyFilter)) {
+        base = getDivisionStatementRows(base, glPartyFilter);
+      } else {
+        base = base.filter((g) => normalizePartyKey(g.party) === normalizePartyKey(glPartyFilter));
+      }
     }
     const q = glSearchText.trim().toLowerCase();
-    if (!q) return true;
-    return `${g.posting_date} ${g.voucher_type} ${g.voucher_no} ${g.account} ${g.party || ''} ${g.remarks || ''} ${g.deduction_details || ''}`.toLowerCase().includes(q);
-  }), [combinedGlEntries, glAccountFilter, glPartyFilter, glSearchText]);
+    if (!q) return base;
+    return base.filter((g) =>
+      `${g.posting_date} ${g.voucher_type} ${g.voucher_no} ${g.account} ${g.party || ''} ${g.remarks || ''} ${g.deduction_details || ''}`.toLowerCase().includes(q)
+    );
+  }, [combinedGlEntries, glAccountFilter, glPartyFilter, glSearchText, nonHoDivisionKeys]);
 
   const chronoEntries = useMemo(() => [...filteredRawEntries].sort(
     (a, b) => String(a.posting_date || '').localeCompare(String(b.posting_date || '')) || (Number(a.id || 0) - Number(b.id || 0))
@@ -924,7 +1003,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
             </div>
           </div>
 
-          <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', overflow: 'hidden' }}>
+          <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', overflowX: 'auto' }}>
             <table className="gl-fixed-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
               <thead>
                 <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left', color: '#475569' }}>
@@ -1149,7 +1228,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px', marginBottom: '12px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px', marginBottom: '12px' }}>
             <div style={{ background: '#f0fdf4', padding: '14px 16px', borderRadius: '10px', border: '1px solid #bbf7d0' }}>
               <span style={{ fontSize: '12px', color: '#166534', fontWeight: '700' }}>Total Debit (+)</span>
               <h3 style={{ margin: '4px 0 0 0', fontSize: '20px', color: '#15803d' }}>
@@ -1231,20 +1310,20 @@ export const AccountsTab: FC<AccountsTabProps> = ({
           </div>
 
           <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', overflowX: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px', tableLayout: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', tableLayout: 'auto' }}>
               <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '2px solid #cbd5e1', textAlign: 'left', color: '#334155' }}>
-                  <th style={{ padding: '10px 8px', width: '28px' }}></th>
-                  <th style={{ padding: '10px 10px', minWidth: '92px', whiteSpace: 'nowrap' }}>Date</th>
-                  <th style={{ padding: '10px 10px', minWidth: '185px', whiteSpace: 'nowrap' }}>Voucher</th>
-                  <th style={{ padding: '10px 8px', minWidth: '82px', textAlign: 'center', whiteSpace: 'nowrap' }}>Status</th>
-                  <th style={{ padding: '10px 10px', minWidth: '215px' }}>Particulars &amp; Party</th>
-                  <th style={{ padding: '10px 10px', minWidth: '102px', textAlign: 'right', whiteSpace: 'nowrap' }}>Gross / Base ({symbol})</th>
-                  <th style={{ padding: '10px 10px', minWidth: '90px', textAlign: 'right', whiteSpace: 'nowrap' }}>Tax ({symbol})</th>
-                  <th style={{ padding: '10px 10px', minWidth: '135px', textAlign: 'right', whiteSpace: 'nowrap' }}>Other Cut ({symbol})</th>
-                  <th style={{ padding: '10px 10px', minWidth: '105px', textAlign: 'right', whiteSpace: 'nowrap' }}>Debit (+)</th>
-                  <th style={{ padding: '10px 10px', minWidth: '105px', textAlign: 'right', whiteSpace: 'nowrap' }}>Credit (-)</th>
-                  <th style={{ padding: '10px 10px', minWidth: '125px', textAlign: 'right', whiteSpace: 'nowrap' }}>Balance</th>
+                <tr style={{ background: '#f8fafc', borderBottom: '2px solid #cbd5e1', textAlign: 'left', color: '#334155', fontSize: '11.5px' }}>
+                  <th style={{ padding: '9px 6px', width: '20px' }}></th>
+                  <th style={{ padding: '9px 7px', whiteSpace: 'nowrap' }}>Date</th>
+                  <th style={{ padding: '9px 7px', whiteSpace: 'nowrap' }}>Voucher</th>
+                  <th style={{ padding: '9px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>Status</th>
+                  <th style={{ padding: '9px 7px', minWidth: '140px' }}>Particulars &amp; Party</th>
+                  <th style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap' }}>Gross / Base ({symbol})</th>
+                  <th style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap' }}>Tax ({symbol})</th>
+                  <th style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap' }}>Other Cut ({symbol})</th>
+                  <th style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap' }}>Debit (+)</th>
+                  <th style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap' }}>Credit (-)</th>
+                  <th style={{ padding: '9px 8px', textAlign: 'right', whiteSpace: 'nowrap' }}>Balance</th>
                 </tr>
               </thead>
               <tbody>
@@ -1291,9 +1370,9 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                       const pStat = String(r.payment_status || 'POSTED');
                       return (
                         <tr key={`${r.id || idx}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                          <td style={{ padding: '9px 8px', color: '#94a3b8' }}>•</td>
-                          <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>{r.posting_date}</td>
-                          <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '8px 6px', color: '#94a3b8' }}>•</td>
+                          <td style={{ padding: '8px 7px', whiteSpace: 'nowrap' }}>{r.posting_date}</td>
+                          <td style={{ padding: '8px 7px', whiteSpace: 'nowrap' }}>
                             <button
                               type="button"
                               title="Click to open & edit voucher"
@@ -1301,34 +1380,34 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                                 event.stopPropagation();
                                 onNavigateToVoucher(String(r.voucher_no || ''), String(r.voucher_type || ''), r);
                               }}
-                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '3px 9px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-block' }}
+                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-block' }}
                             >
                               {r.voucher_type} #{String(r.voucher_no || '').replace(/^#/, '')}
                             </button>
                           </td>
-                          <td style={{ padding: '9px 8px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '8px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>
                             <span style={{
-                              padding: '2px 7px',
+                              padding: '2px 6px',
                               borderRadius: '999px',
-                              fontSize: '10.5px',
+                              fontSize: '10px',
                               fontWeight: '800',
-                              background: pStat === 'PAID' ? '#dcfce7' : pStat === 'UNPAID' ? '#fee2e2' : pStat === 'PARTIAL' ? '#fef3c7' : '#f1f5f9',
-                              color: pStat === 'PAID' ? '#15803d' : pStat === 'UNPAID' ? '#b91c1c' : pStat === 'PARTIAL' ? '#b45309' : '#475569',
+                              background: pStat === 'PAID' ? '#dcfce7' : pStat === 'UNPAID' ? '#fee2e2' : pStat === 'PARTIAL' ? '#fef3c7' : pStat === 'CONTRA' ? '#e0e7ff' : '#f1f5f9',
+                              color: pStat === 'PAID' ? '#15803d' : pStat === 'UNPAID' ? '#b91c1c' : pStat === 'PARTIAL' ? '#b45309' : pStat === 'CONTRA' ? '#4338ca' : '#475569',
                             }}>
                               {pStat}
                             </span>
                           </td>
-                          <td style={{ padding: '9px 10px' }}>{(() => { const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit(r); return (<><div>{r.remarks ? `${r.account} — ${cleanRemarks}` : r.account}</div><div style={{ fontSize: '11px', color: '#64748b' }}>{r.party || '-'}{unitLabel ? ` • Unit: ${unitLabel}` : ''}</div></>); })()}</td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: '600' }}>{gAmt > 0 ? formatINR(gAmt) : '-'}</td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1', fontWeight: '600' }}>{tAmt > 0 ? formatINR(tAmt) : '-'}</td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', color: '#b45309', fontWeight: '600' }}>{dAmt > 0 ? formatINR(dAmt) : '-'}</td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', color: '#15803d', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '8px 7px' }}>{(() => { const { cleanRemarks, unitLabel } = formatGlRemarksAndUnit(r); return (<><div>{r.remarks ? `${r.account} — ${cleanRemarks}` : r.account}</div><div style={{ fontSize: '11px', color: '#64748b' }}>{r.party || '-'}{unitLabel ? ` • Unit: ${unitLabel}` : ''}</div></>); })()}</td>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', whiteSpace: 'nowrap', fontWeight: '600' }}>{gAmt > 0 ? formatINR(gAmt) : '-'}</td>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1', fontWeight: '600' }}>{tAmt > 0 ? formatINR(tAmt) : '-'}</td>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', color: '#b45309', fontWeight: '600' }}>{dAmt > 0 ? formatINR(dAmt) : '-'}</td>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', color: '#15803d', fontWeight: '700', whiteSpace: 'nowrap' }}>
                             {dr > 0 ? `+${symbol} ${formatINR(dr)}` : '-'}
                           </td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', color: '#dc2626', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', color: '#dc2626', fontWeight: '700', whiteSpace: 'nowrap' }}>
                             {cr > 0 ? `-${symbol} ${formatINR(cr)}` : '-'}
                           </td>
-                          <td style={{ padding: '9px 10px', textAlign: 'right', fontWeight: '800', whiteSpace: 'nowrap', color: bal >= 0 ? '#15803d' : '#dc2626' }}>
+                          <td style={{ padding: '8px 8px', textAlign: 'right', fontWeight: '800', whiteSpace: 'nowrap', color: bal >= 0 ? '#15803d' : '#dc2626' }}>
                             {bal >= 0 ? '+' : '-'}{symbol} {formatINR(bal)} {bal >= 0 ? 'Dr' : 'Cr'}
                           </td>
                         </tr>
@@ -1351,11 +1430,11 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                             cursor: hasMultiple ? 'pointer' : 'default',
                           }}
                         >
-                          <td style={{ padding: '10px 8px', fontWeight: '800', color: '#0f766e' }}>
+                          <td style={{ padding: '8px 6px', fontWeight: '800', color: '#0f766e' }}>
                             {hasMultiple ? (isOpen ? '▼' : '▶') : '•'}
                           </td>
-                          <td style={{ padding: '10px 10px', whiteSpace: 'nowrap', fontWeight: '600' }}>{grp.posting_date}</td>
-                          <td style={{ padding: '10px 10px', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '8px 7px', whiteSpace: 'nowrap', fontWeight: '600' }}>{grp.posting_date}</td>
+                          <td style={{ padding: '8px 7px', whiteSpace: 'nowrap' }}>
                             <button
                               type="button"
                               title="Click to open & edit voucher"
@@ -1363,24 +1442,24 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                                 event.stopPropagation();
                                 onNavigateToVoucher(String(grp.voucher_no || ''), String(grp.voucher_type || ''), grp.rows[0]);
                               }}
-                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '3px 10px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-block' }}
+                              style={{ border: '1px solid #bfdbfe', borderRadius: '999px', background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', fontSize: '11px', fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap', display: 'inline-block' }}
                             >
                               {grp.voucher_type} #{String(grp.voucher_no || '').replace(/^#/, '')}
                             </button>
                           </td>
-                          <td style={{ padding: '10px 8px', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '8px 6px', textAlign: 'center', whiteSpace: 'nowrap' }}>
                             <span style={{
-                              padding: '2px 8px',
+                              padding: '2px 6px',
                               borderRadius: '999px',
-                              fontSize: '10.5px',
+                              fontSize: '10px',
                               fontWeight: '800',
-                              background: pStat === 'PAID' ? '#dcfce7' : pStat === 'UNPAID' ? '#fee2e2' : pStat === 'PARTIAL' ? '#fef3c7' : '#f1f5f9',
-                              color: pStat === 'PAID' ? '#15803d' : pStat === 'UNPAID' ? '#b91c1c' : pStat === 'PARTIAL' ? '#b45309' : '#475569',
+                              background: pStat === 'PAID' ? '#dcfce7' : pStat === 'UNPAID' ? '#fee2e2' : pStat === 'PARTIAL' ? '#fef3c7' : pStat === 'CONTRA' ? '#e0e7ff' : '#f1f5f9',
+                              color: pStat === 'PAID' ? '#15803d' : pStat === 'UNPAID' ? '#b91c1c' : pStat === 'PARTIAL' ? '#b45309' : pStat === 'CONTRA' ? '#4338ca' : '#475569',
                             }}>
                               {pStat}
                             </span>
                           </td>
-                          <td style={{ padding: '10px 10px', color: '#334155' }}>
+                          <td style={{ padding: '8px 7px', color: '#334155' }}>
                             <div style={{ fontWeight: '600' }}>{grp.summaryText}</div>
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginTop: '3px' }}>
                               {grp.party && grp.party !== '-' && (
@@ -1393,10 +1472,10 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                               )}
                             </div>
                           </td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: '600', whiteSpace: 'nowrap', color: '#0f172a' }}>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', fontWeight: '600', whiteSpace: 'nowrap', color: '#0f172a' }}>
                             {grp.grossAmt > 0 ? `${symbol} ${formatINR(grp.grossAmt)}` : '-'}
                           </td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1', fontWeight: '600' }}>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1', fontWeight: '600' }}>
                             {grp.taxAmt > 0 ? (
                               <>
                                 <div>{symbol} {formatINR(grp.taxAmt)}</div>
@@ -1404,7 +1483,7 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                               </>
                             ) : '-'}
                           </td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', color: '#b45309', fontWeight: '600' }}>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', color: '#b45309', fontWeight: '600' }}>
                             {grp.deductionAmt > 0 ? (
                               <>
                                 <div style={{ whiteSpace: 'nowrap' }}>{symbol} {formatINR(grp.deductionAmt)}</div>
@@ -1414,13 +1493,13 @@ export const AccountsTab: FC<AccountsTabProps> = ({
                               </>
                             ) : '-'}
                           </td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', color: '#15803d', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', color: '#15803d', fontWeight: '700', whiteSpace: 'nowrap' }}>
                             {grp.primaryDr > 0 ? `+${symbol} ${formatINR(grp.primaryDr)}` : '-'}
                           </td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', color: '#dc2626', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                          <td style={{ padding: '8px 7px', textAlign: 'right', color: '#dc2626', fontWeight: '700', whiteSpace: 'nowrap' }}>
                             {grp.primaryCr > 0 ? `-${symbol} ${formatINR(grp.primaryCr)}` : '-'}
                           </td>
-                          <td style={{ padding: '10px 10px', textAlign: 'right', fontWeight: '800', whiteSpace: 'nowrap', color: grp.closingBal >= 0 ? '#15803d' : '#dc2626' }}>
+                          <td style={{ padding: '8px 8px', textAlign: 'right', fontWeight: '800', whiteSpace: 'nowrap', color: grp.closingBal >= 0 ? '#15803d' : '#dc2626' }}>
                             {grp.closingBal >= 0 ? '+' : '-'}{symbol} {formatINR(grp.closingBal)} {grp.closingBal >= 0 ? 'Dr' : 'Cr'}
                           </td>
                         </tr>
@@ -1454,26 +1533,26 @@ export const AccountsTab: FC<AccountsTabProps> = ({
               </tbody>
               {displayedGlEntries.length > 0 && (
                 <tfoot>
-                  <tr style={{ background: '#f8fafc', borderTop: '2px solid #94a3b8', fontWeight: '800', fontSize: '12.5px', color: '#0f172a' }}>
-                    <td colSpan={5} style={{ padding: '11px 10px', textAlign: 'right' }}>
+                  <tr style={{ background: '#f8fafc', borderTop: '2px solid #94a3b8', fontWeight: '800', fontSize: '12px', color: '#0f172a' }}>
+                    <td colSpan={5} style={{ padding: '9px 7px', textAlign: 'right' }}>
                       TOTAL ({statementResult.groups.length} Vouchers):
                     </td>
-                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    <td style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap' }}>
                       {symbol} {formatINR(effectiveGross)}
                     </td>
-                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1' }}>
+                    <td style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap', color: '#0369a1' }}>
                       {symbol} {formatINR(effectiveTax)}
                     </td>
-                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#b45309' }}>
+                    <td style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap', color: '#b45309' }}>
                       {symbol} {formatINR(effectiveDeduction)}
                     </td>
-                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#15803d' }}>
+                    <td style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap', color: '#15803d' }}>
                       +{symbol} {formatINR(effectiveDebit)}
                     </td>
-                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: '#dc2626' }}>
+                    <td style={{ padding: '9px 7px', textAlign: 'right', whiteSpace: 'nowrap', color: '#dc2626' }}>
                       -{symbol} {formatINR(effectiveCredit)}
                     </td>
-                    <td style={{ padding: '11px 10px', textAlign: 'right', whiteSpace: 'nowrap', color: effectiveClosing >= 0 ? '#15803d' : '#dc2626' }}>
+                    <td style={{ padding: '9px 8px', textAlign: 'right', whiteSpace: 'nowrap', color: effectiveClosing >= 0 ? '#15803d' : '#dc2626' }}>
                       {effectiveClosing >= 0 ? '+' : '-'}{symbol} {formatINR(effectiveClosing)} {effectiveClosing >= 0 ? 'Dr' : 'Cr'}
                     </td>
                   </tr>

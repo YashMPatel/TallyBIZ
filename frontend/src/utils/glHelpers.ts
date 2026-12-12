@@ -46,6 +46,52 @@ export function normalizePartyKey(name: unknown): string {
   return String(name || '').replace(/[\s\u00A0]+/g, ' ').trim().toLowerCase();
 }
 
+const DIVISION_OUTFLOW_VOUCHERS = new Set([
+  'request settlement',
+  'salary payout',
+  'counter receipt',
+  'payment entry',
+  'asset purchase',
+  'bank cash withdrawal',
+  'cash deposit to bank',
+]);
+
+const DIVISION_INFLOW_VOUCHERS = new Set([
+  'payment entry',
+  'cash received voucher',
+  'bank cash withdrawal',
+  'cash deposit to bank',
+]);
+
+export function isDivisionPaymentOutflowRow(row: GLEntryRow, divisionName: string): boolean {
+  const unitName = normalizePartyKey((row as any).division_name || (row as any).unit_name || '');
+  if (!unitName || unitName !== normalizePartyKey(divisionName)) return false;
+  const vType = String(row.voucher_type || '').trim().toLowerCase();
+  const acct = String(row.account || '').trim().toLowerCase();
+  const isBankOrCash = acct.startsWith('bank') || acct.startsWith('cash') || acct === 'unit petty cash';
+  if (!isBankOrCash) return false;
+  if (Number(row.credit || 0) > 0 && DIVISION_OUTFLOW_VOUCHERS.has(vType)) return true;
+  if (Number(row.debit || 0) > 0 && DIVISION_INFLOW_VOUCHERS.has(vType)) return true;
+  return false;
+}
+
+export function getDivisionStatementRows(entries: GLEntryRow[], divisionName: string): GLEntryRow[] {
+  const divKey = normalizePartyKey(divisionName);
+  const directPartyRows = entries.filter((g) => normalizePartyKey(g.party) === divKey);
+  const existingVouchers = new Set(
+    directPartyRows.map(
+      (g) => `${String(g.voucher_type || '').trim().toLowerCase()}|${String(g.voucher_no || '').trim().toLowerCase()}`,
+    ),
+  );
+  const paymentRows = entries.filter((g) => {
+    if (normalizePartyKey(g.party) === divKey) return false;
+    if (!isDivisionPaymentOutflowRow(g, divisionName)) return false;
+    const vKey = `${String(g.voucher_type || '').trim().toLowerCase()}|${String(g.voucher_no || '').trim().toLowerCase()}`;
+    return !existingVouchers.has(vKey);
+  });
+  return [...directPartyRows, ...paymentRows];
+}
+
 export function buildSalaryRequestLedgerRows(requests: unknown[]): GLEntryRow[] {
   const rows: GLEntryRow[] = [];
   const currency = localStorage.getItem('active_company_symbol') || '₹';
@@ -454,7 +500,16 @@ export function buildStatementVoucherGroups(
       netVal = rowGrossDrCr;
     }
     if (!payStat) {
-      payStat = vTypeLower.includes('payment') || vTypeLower.includes('counter') || vTypeLower.includes('cash') ? 'PAID' : 'POSTED';
+      payStat =
+        vTypeLower.includes('bank cash withdrawal') || vTypeLower.includes('cash deposit to bank')
+          ? 'CONTRA'
+          : vTypeLower.includes('payment')
+          || vTypeLower.includes('counter')
+          || vTypeLower.includes('cash')
+          || vTypeLower.includes('request settlement')
+          || vTypeLower.includes('asset purchase')
+            ? 'PAID'
+            : 'POSTED';
     }
 
     // Populate synthetic sub-lines for 1-line Sales/Purchase rows so click-to-expand still works cleanly.

@@ -2,7 +2,7 @@ from rest_framework import serializers
 from decimal import Decimal
 from django.db import transaction
 from django.db.models import Sum
-from .models import PaymentEntry, JournalEntry, JournalEntryLine, GLEntry, BusinessUnit, PaymentInvoiceAllocation
+from .models import PaymentEntry, JournalEntry, JournalEntryLine, GLEntry, BusinessUnit, PaymentInvoiceAllocation, CompanyBankAccount
 from selling.models import SalesInvoice
 from buying.models import PurchaseInvoice
 from stock.models import StockLedgerEntry
@@ -94,8 +94,40 @@ def _post_payment_gl(payment):
         voucher_no=payment.voucher_no,
     ).delete()
 
-    if getattr(payment, 'bank_account', None):
-        bank_or_cash = payment.bank_account.ledger_name
+    bank_acc = getattr(payment, 'bank_account', None)
+    if not bank_acc and payment.mode_of_payment in ['Bank', 'Cheque'] and payment.company_id:
+        if payment.unit_id:
+            bank_acc = (
+                CompanyBankAccount.objects.filter(
+                    company_id=payment.company_id,
+                    unit_id=payment.unit_id,
+                    is_active=True,
+                )
+                .order_by('id')
+                .first()
+            )
+        if not bank_acc:
+            bank_acc = (
+                CompanyBankAccount.objects.filter(
+                    company_id=payment.company_id,
+                    purpose='SALES_PURCHASE',
+                    is_active=True,
+                )
+                .order_by('id')
+                .first()
+                or CompanyBankAccount.objects.filter(
+                    company_id=payment.company_id,
+                    is_active=True,
+                )
+                .order_by('id')
+                .first()
+            )
+        if bank_acc:
+            payment.bank_account = bank_acc
+            payment.save(update_fields=['bank_account'])
+
+    if bank_acc:
+        bank_or_cash = bank_acc.ledger_name
     else:
         bank_or_cash = "Bank Account" if payment.mode_of_payment in ['Bank', 'Cheque'] else "Cash Account"
     comp = payment.company

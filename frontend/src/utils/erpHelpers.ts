@@ -5,8 +5,21 @@ export const API_BASE = (() => {
   try {
     const custom = typeof localStorage !== 'undefined' ? localStorage.getItem('custom_api_base') : null;
     if (custom && custom.trim()) return custom.trim().replace(/\/$/, '');
-    if (typeof window !== 'undefined' && window.location.protocol === 'file:') {
-      return 'https://tallybiz.yantresh.com/api';
+    if (typeof window !== 'undefined') {
+      if (window.location.protocol === 'file:') {
+        return 'https://tallybiz.yantresh.com/api';
+      }
+      const host = window.location.hostname;
+      if (
+        (window.location.protocol === 'https:' || window.location.protocol === 'http:') &&
+        host &&
+        host !== 'localhost' &&
+        host !== '127.0.0.1' &&
+        window.location.port !== '5173' &&
+        window.location.port !== '3000'
+      ) {
+        return `${window.location.origin}/api`;
+      }
     }
   } catch {}
   return 'http://127.0.0.1:8000/api';

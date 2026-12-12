@@ -246,7 +246,7 @@ export const BankAccountsTab: React.FC<BankAccountsTabProps> = ({ activeCompany,
 
       {/* Fixed Assets & Machinery Register */}
       {assets.length > 0 && (
-        <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '18px' }}>
+        <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '18px', overflowX: 'auto' }}>
           <h3 style={{ margin: '0 0 12px 0', fontSize: '16px' }}>🏭 Company &amp; Unit Fixed Assets / Machinery Register</h3>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
             <thead>
@@ -277,7 +277,7 @@ export const BankAccountsTab: React.FC<BankAccountsTabProps> = ({ activeCompany,
 
       {/* Recent Department Fund Transfers */}
       {transfers.length > 0 && (
-        <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '18px' }}>
+        <div style={{ background: '#fff', borderRadius: '10px', border: '1px solid #e2e8f0', padding: '18px', overflowX: 'auto' }}>
           <h3 style={{ margin: '0 0 12px 0', fontSize: '16px' }}>⇄ Department Bank-to-Bank Fund Transfers</h3>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
             <thead>

@@ -152,6 +152,7 @@ class ApprovalLimitSetting(models.Model):
 class PaymentEntry(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, null=True, blank=True, related_name='payments')
     unit = models.ForeignKey(BusinessUnit, on_delete=models.SET_NULL, null=True, blank=True, related_name='payments')
+    bank_account = models.ForeignKey('CompanyBankAccount', on_delete=models.SET_NULL, null=True, blank=True, related_name='payment_entries')
     voucher_no = models.CharField(max_length=255)
     posting_date = models.DateField()
     payment_type = models.CharField(max_length=20)

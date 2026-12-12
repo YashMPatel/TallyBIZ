@@ -1284,8 +1284,16 @@ function MainERPApp() {
     const partyType = paymentForm.payment_type === 'Receive' ? 'Customer' : 'Supplier';
     const url = editingId ? `${API_BASE}/accounts/payments/${editingId}/` : `${API_BASE}/accounts/payments/`;
     const method = editingId ? 'PUT' : 'POST';
+    const rawBankId = (paymentForm as any).bank_account;
+    const defaultUnitBank = bankAccountsList.find((b: any) => String(b.unit_id || '') === String(activeUnitId));
+    const resolvedBankId = rawBankId
+      ? Number(rawBankId)
+      : (paymentForm.mode_of_payment === 'Bank' || paymentForm.mode_of_payment === 'Cheque') && defaultUnitBank
+        ? Number(defaultUnitBank.id)
+        : null;
     const paymentPayload = {
       ...paymentForm,
+      bank_account: resolvedBankId,
       company: activeCompany?.id || localStorage.getItem('active_company_id'),
       party_type: partyType,
       paid_amount: amount.toFixed(2)
@@ -1438,7 +1446,7 @@ function MainERPApp() {
         <header
           className="no-print"
           style={{
-            position: 'sticky', top: 0, left: 0, right: 0, zIndex: 100, display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 24px', background: '#ffffff', borderBottom: '1px solid #e2e8f0', boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
+            position: 'sticky', top: 0, left: 0, right: 0, zIndex: 100, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', padding: '6px clamp(12px, 2vw, 24px)', background: '#ffffff', borderBottom: '1px solid #e2e8f0', boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -2037,7 +2045,7 @@ function MainERPApp() {
           </div>
         </header>
 
-        <div key={`${activeCompany?.id}-${activeUnitId}`} style={{ padding: '28px 36px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+        <div key={`${activeCompany?.id}-${activeUnitId}`} style={{ padding: 'clamp(12px, 2vw, 24px) clamp(12px, 2.2vw, 28px)', maxWidth: '100%', display: 'flex', flexDirection: 'column', gap: '20px' }}>
           <OfflineSyncBanner
             companyId={Number(activeCompany?.id) || undefined}
             userRole={String((user as any)?.role || '')}
@@ -2180,6 +2188,7 @@ function MainERPApp() {
           {activeTab === 'accounts' && (
             <AccountsTab
               activeCompanyId={activeCompany?.id}
+              businessUnits={businessUnits}
               glEntries={glEntries}
               allPartyNames={allPartyNames}
               customers={customers}
@@ -2719,10 +2728,10 @@ function MainERPApp() {
                   <label style={{ fontSize: '12px', fontWeight: '600', color: '#1d4ed8' }}>Bank Account (Separate Statement Ledger)</label>
                   <select
                     style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #93c5fd', background: '#eff6ff', marginTop: '4px' }}
-                    value={(paymentForm as any).bank_account || ''}
+                    value={(paymentForm as any).bank_account || String(bankAccountsList.find((b: any) => String(b.unit_id || '') === String(activeUnitId))?.id || '')}
                     onChange={e => setPaymentForm({ ...paymentForm, bank_account: e.target.value } as any)}
                   >
-                    <option value="">-- Default Central Bank Account --</option>
+                    <option value="">-- Auto-Select Division Bank Account --</option>
                     {bankAccountsList.map((b: any) => (
                       <option key={b.id} value={b.id}>
                         {b.account_name} ({b.purpose_label})

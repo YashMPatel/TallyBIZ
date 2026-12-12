@@ -114,9 +114,10 @@ def sync_salary_request_gl(request_obj, include_payout=False, payout_bank_accoun
     }
 
     posting_date = request_obj.posting_date or timezone.now().date()
+    unit_bank_q = Q(unit=unit) | Q(unit__isnull=True) if (unit and unit.unit_type == 'HO') else Q(unit=unit)
     bank_account = payout_bank_account or CompanyBankAccount.objects.filter(
-        company=company, unit=unit, is_active=True
-    ).first()
+        company=company, is_active=True
+    ).filter(unit_bank_q).first()
     bank_ledger = bank_account.ledger_name if bank_account else 'Bank Account'
     rows = []
 
@@ -345,23 +346,39 @@ class UnitPettyCashAPIView(APIView):
 
         ho_unit = BusinessUnit.objects.filter(company=comp, unit_type='HO').first() or unit_obj
         bank_id = data.get('bank_account_id')
-        bank_obj = CompanyBankAccount.objects.filter(company=comp, id=bank_id).first() if bank_id else None
-        if txn_type in ('BANK_WITHDRAWAL', 'CASH_DEPOSIT') and unit_obj.unit_type != 'HO':
-            if bank_obj and bank_obj.unit_id != unit_obj.id:
-                return Response(
-                    {'error': f"Access denied: {bank_obj.account_name} is not allocated to {unit_obj.name}."},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
-            if not bank_obj:
-                bank_obj = CompanyBankAccount.objects.filter(company=comp, unit=unit_obj, is_active=True).first()
-            if not bank_obj:
-                return Response(
-                    {'error': f"No bank account is allocated to {unit_obj.name}. Ask Head Office to assign a bank account first."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-        elif not bank_obj and txn_type in ('BANK_WITHDRAWAL', 'CASH_DEPOSIT', 'HO_ALLOCATION'):
+        bank_obj = CompanyBankAccount.objects.filter(company=comp, id=bank_id, is_active=True).first() if bank_id else None
+        if txn_type == 'HO_ALLOCATION' and ho_unit and unit_obj.id == ho_unit.id:
+            return Response(
+                {'error': "Use 'Bank Cash Withdrawal (+)' to add cash from a Head Office bank into the Head Office Cash Counter."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if txn_type in ('BANK_WITHDRAWAL', 'CASH_DEPOSIT'):
+            if unit_obj.unit_type != 'HO':
+                if bank_obj and bank_obj.unit_id != unit_obj.id:
+                    return Response(
+                        {'error': f"Access denied: {bank_obj.account_name} is not allocated to {unit_obj.name}."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+                if not bank_obj:
+                    bank_obj = CompanyBankAccount.objects.filter(company=comp, unit=unit_obj, is_active=True).first()
+                if not bank_obj:
+                    return Response(
+                        {'error': f"No bank account is allocated to {unit_obj.name}. Ask Head Office to assign a bank account first."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                if bank_obj and bank_obj.unit_id not in (unit_obj.id, None):
+                    return Response(
+                        {'error': f"Access denied: {bank_obj.account_name} is allocated to {bank_obj.unit.name if bank_obj.unit else 'another unit'}, not Head Office."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+                if not bank_obj:
+                    bank_obj = CompanyBankAccount.objects.filter(
+                        company=comp, is_active=True
+                    ).filter(Q(unit=unit_obj) | Q(unit__isnull=True)).first()
+        elif not bank_obj and txn_type == 'HO_ALLOCATION':
             bank_obj = (
-                CompanyBankAccount.objects.filter(company=comp, unit=unit_obj, is_active=True).first()
+                CompanyBankAccount.objects.filter(company=comp, is_active=True).filter(Q(unit=ho_unit) | Q(unit__isnull=True)).first()
                 or CompanyBankAccount.objects.filter(company=comp, is_active=True).first()
             )
         bank_ledger = bank_obj.ledger_name if bank_obj else 'Bank Account'
@@ -853,14 +870,15 @@ class DepartmentRequestListCreateAPIView(APIView):
         # Direct expense payout from Unit's own Bank Account when explicitly requested.
         if req_type == 'EXPENSE' and bool(data.get('pay_directly_from_unit_bank')) and calc_amt > 0:
             bank_id = data.get('bank_account_id')
+            exp_unit_bank_q = Q(unit=from_u) | Q(unit__isnull=True) if from_u.unit_type == 'HO' else Q(unit=from_u)
             unit_bank = (
                 CompanyBankAccount.objects.select_for_update().filter(
-                    company=comp, id=bank_id, unit=from_u, is_active=True
-                ).first()
+                    company=comp, id=bank_id, is_active=True
+                ).filter(exp_unit_bank_q).first()
                 if bank_id
                 else CompanyBankAccount.objects.select_for_update().filter(
-                    company=comp, unit=from_u, is_active=True
-                ).first()
+                    company=comp, is_active=True
+                ).filter(exp_unit_bank_q).first()
             )
             if not unit_bank:
                 raise ValueError(f'No active Unit Bank account found for {from_u.name}.')
@@ -1108,12 +1126,16 @@ class DepartmentRequestResolveAPIView(APIView):
 
             bank_obj = None
             if bank_total:
+                sal_unit_bank_q = (
+                    Q(unit=req_obj.from_unit) | Q(unit__isnull=True)
+                    if req_obj.from_unit.unit_type == 'HO'
+                    else Q(unit=req_obj.from_unit)
+                )
                 bank_obj = CompanyBankAccount.objects.select_for_update().filter(
                     company=comp,
                     id=request.data.get('bank_account_id'),
-                    unit=req_obj.from_unit,
                     is_active=True,
-                ).first()
+                ).filter(sal_unit_bank_q).first()
                 if not bank_obj:
                     return Response(
                         {'error': 'Select an active Unit Bank account for this division.'},
@@ -1305,6 +1327,11 @@ class DepartmentRequestResolveAPIView(APIView):
 
         if amt > 0 and req_obj.request_type in ('SALARY', 'EXPENSE', 'PETTY_TOPUP'):
             if payment_mode == 'FUND_UNIT_BANK':
+                if ho_unit and req_obj.from_unit_id == ho_unit.id:
+                    return Response(
+                        {'error': 'Head Office cannot transfer funds to itself via Fund Unit Bank. Select a Head Office Bank and click Pay directly.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 ho_bank = (
                     CompanyBankAccount.objects.filter(
                         company=comp, id=bank_account_id, is_active=True
@@ -1399,9 +1426,24 @@ class DepartmentRequestResolveAPIView(APIView):
                         or ''
                     ).strip()
                 bank_unit = (bank_obj.unit if bank_obj and bank_obj.unit else ho_unit) if payment_mode != 'CASH' else ho_unit
+                if payment_mode == 'CASH' and bank_unit and bank_unit.id == req_obj.from_unit_id:
+                    # Paying a unit's own cash expense (including Head Office) uses its Unit Petty Cash Counter.
+                    pay_ledger = 'Unit Petty Cash'
+                    cash_bal_agg = GLEntry.objects.filter(
+                        company=comp, unit=req_obj.from_unit, account='Unit Petty Cash', is_cancelled=False,
+                    ).aggregate(debit_total=Sum('debit'), credit_total=Sum('credit'))
+                    avail_cash = (
+                        (cash_bal_agg['debit_total'] or Decimal('0.00')) -
+                        (cash_bal_agg['credit_total'] or Decimal('0.00'))
+                    ).quantize(Decimal('0.01'))
+                    if avail_cash < amt:
+                        return Response(
+                            {'error': f"Insufficient Cash-on-Hand in {req_obj.from_unit.name} Counter (Available: ₹{avail_cash:,.2f}, Required: ₹{amt:,.2f}). First do 'Bank Cash Withdrawal (+)'."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
 
-                if payment_mode != 'CASH' and bank_obj and bank_unit and bank_unit.id == req_obj.from_unit_id:
-                    # Paid directly from the Unit's own Bank Account: credit that Unit Bank directly (no HO inter-division entry).
+                if bank_unit and bank_unit.id == req_obj.from_unit_id and (payment_mode == 'CASH' or bank_obj):
+                    # Paid directly from the Division/HO's own Bank Account or Cash Counter: no self inter-division entry.
                     pay_cnt = PaymentEntry.objects.filter(company=comp).count() + 1
                     pvno = f"PAY-{pay_cnt:04d}"
                     PaymentEntry.objects.create(

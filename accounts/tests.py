@@ -815,3 +815,294 @@ class SalaryRequestGLTests(TestCase):
         call_command('repair_unit_expense_gl', request_no='REQ-0004', company_id=self.company.id, stdout=StringIO())
 
         self.assertEqual(unit_bank.get_available_balance(), Decimal('1040000.00'))
+
+    def test_division_ledger_includes_unit_payment_outflows_for_ho(self):
+        mfg_unit = BusinessUnit.objects.get(company=self.company, unit_type='MANUFACTURING')
+        ho_unit = BusinessUnit.objects.get(company=self.company, unit_type='HO')
+        unit_bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=mfg_unit,
+            account_name='ICICI Unit Division',
+            opening_balance='0.00',
+        )
+        # 1. HO funds Manufacturing Unit Bank (REQ-0003)
+        GLEntry.objects.create(
+            company=self.company, unit=ho_unit, posting_date='2026-12-12',
+            account='Inter-Division Receivable', party_type='Division', party=mfg_unit.name,
+            voucher_type='Unit Bank Funding', voucher_no='REQ-0003',
+            debit=Decimal('1700000.00'), credit=Decimal('0.00'),
+        )
+        GLEntry.objects.create(
+            company=self.company, unit=mfg_unit, posting_date='2026-12-12',
+            account=unit_bank.ledger_name,
+            voucher_type='Unit Bank Funding', voucher_no='REQ-0003',
+            debit=Decimal('1700000.00'), credit=Decimal('0.00'),
+        )
+        # 2. Internal Bank -> Petty Cash withdrawal (CWD-0002) should not count as external expense
+        GLEntry.objects.create(
+            company=self.company, unit=mfg_unit, posting_date='2026-12-12',
+            account='Unit Petty Cash', voucher_type='Bank Cash Withdrawal', voucher_no='CWD-0002',
+            debit=Decimal('120000.00'), credit=Decimal('0.00'),
+        )
+        GLEntry.objects.create(
+            company=self.company, unit=mfg_unit, posting_date='2026-12-12',
+            account=unit_bank.ledger_name, voucher_type='Bank Cash Withdrawal', voucher_no='CWD-0002',
+            debit=Decimal('0.00'), credit=Decimal('120000.00'),
+        )
+        # 3. Direct Unit Bank Expense payment (REQ-0004 light bill)
+        GLEntry.objects.create(
+            company=self.company, unit=mfg_unit, posting_date='2026-12-12',
+            account='Unit Operating Expenses', party_type='Payee', party='Torrent Power Bill',
+            voucher_type='Request Settlement', voucher_no='REQ-0004',
+            debit=Decimal('540000.00'), credit=Decimal('0.00'),
+            remarks='Electricity, Gas & Utility Bills - Torrent Power Bill (REQ-0004)',
+        )
+        GLEntry.objects.create(
+            company=self.company, unit=mfg_unit, posting_date='2026-12-12',
+            account=unit_bank.ledger_name,
+            voucher_type='Request Settlement', voucher_no='REQ-0004',
+            debit=Decimal('0.00'), credit=Decimal('540000.00'),
+            remarks='Paid REQ-0004 (Bank (ICICI Unit Division)): Electricity, Gas & Utility Bills - Torrent Power Bill',
+        )
+
+        # 4. Petty cash expense (PCR-0003) from Cash Counter
+        GLEntry.objects.create(
+            company=self.company, unit=mfg_unit, posting_date='2026-12-12',
+            account='Daily Unit Expense', party_type='Payee', party='Courier',
+            voucher_type='Counter Receipt', voucher_no='PCR-0003',
+            debit=Decimal('2300.00'), credit=Decimal('0.00'),
+        )
+        GLEntry.objects.create(
+            company=self.company, unit=mfg_unit, posting_date='2026-12-12',
+            account='Unit Petty Cash',
+            voucher_type='Counter Receipt', voucher_no='PCR-0003',
+            debit=Decimal('0.00'), credit=Decimal('2300.00'),
+        )
+
+        user = get_user_model().objects.create_user(
+            username='ho-division-viewer',
+            password='test-password',
+        )
+        user.profile.company = self.company
+        user.profile.role = 'ADMIN'
+        user.profile.is_approved = True
+        user.profile.save()
+
+        gl_req = APIRequestFactory().get(
+            f'/api/accounts/general-ledger/?company_id={self.company.id}&party={mfg_unit.name}'
+        )
+        force_authenticate(gl_req, user=user)
+        gl_res = GeneralLedgerAPIView.as_view()(gl_req)
+
+        self.assertEqual(gl_res.status_code, 200)
+        vouchers = [(row['voucher_type'], row['voucher_no'], row['debit'], row['credit'], row['payment_status']) for row in gl_res.data]
+        self.assertEqual(
+            vouchers,
+            [
+                ('Unit Bank Funding', 'REQ-0003', 1700000.0, 0.0, 'POSTED'),
+                ('Bank Cash Withdrawal', 'CWD-0002', 120000.0, 0.0, 'CONTRA'),
+                ('Bank Cash Withdrawal', 'CWD-0002', 0.0, 120000.0, 'CONTRA'),
+                ('Request Settlement', 'REQ-0004', 0.0, 540000.0, 'PAID'),
+                ('Counter Receipt', 'PCR-0003', 0.0, 2300.0, 'PAID'),
+            ],
+        )
+        net_bal = sum(row['debit'] - row['credit'] for row in gl_res.data)
+        self.assertEqual(net_bal, 1157700.0)
+
+    def test_payment_entry_routes_to_unit_bank_and_shows_in_division_ledger(self):
+        from .models import PaymentEntry
+        from .serializers import PaymentEntrySerializer
+
+        trading_unit = self.unit
+        kotak_bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=trading_unit,
+            account_name='KOTAK Sales & Pur',
+            purpose='SALES_PURCHASE',
+            opening_balance='0.00',
+        )
+        # Simulate a legacy PaymentEntry previously posted to generic "Bank Account"
+        pay = PaymentEntry.objects.create(
+            company=self.company,
+            unit=trading_unit,
+            voucher_no='PAY-0573',
+            posting_date='2026-12-08',
+            payment_type='Receive',
+            party_type='Customer',
+            party_name='Test Customer',
+            mode_of_payment='Bank',
+            paid_amount=Decimal('472000.00'),
+            reference_no='CHQ-8754',
+        )
+        GLEntry.objects.create(
+            company=self.company, unit=trading_unit, posting_date='2026-12-08',
+            account='Bank Account', voucher_type='Payment Entry', voucher_no='PAY-0573',
+            debit=Decimal('472000.00'), credit=Decimal('0.00'),
+        )
+        GLEntry.objects.create(
+            company=self.company, unit=trading_unit, posting_date='2026-12-08',
+            account='Debtors', party_type='Customer', party='Test Customer',
+            voucher_type='Payment Entry', voucher_no='PAY-0573',
+            debit=Decimal('0.00'), credit=Decimal('472000.00'),
+        )
+
+        call_command('repair_payment_bank_gl', company_id=self.company.id, voucher_no='PAY-0573', stdout=StringIO())
+
+        pay.refresh_from_db()
+        self.assertEqual(pay.bank_account_id, kotak_bank.id)
+        self.assertEqual(kotak_bank.get_available_balance(), Decimal('472000.00'))
+        self.assertFalse(GLEntry.objects.filter(
+            company=self.company, voucher_no='PAY-0573', account='Bank Account', is_cancelled=False,
+        ).exists())
+
+        # Also test serializer auto-links new Bank payments to unit bank
+        ser = PaymentEntrySerializer(data={
+            'company': self.company.id,
+            'unit': trading_unit.id,
+            'voucher_no': 'PAY-0574',
+            'posting_date': '2026-12-12',
+            'payment_type': 'Receive',
+            'party_type': 'Customer',
+            'party_name': 'Test Customer',
+            'mode_of_payment': 'Bank',
+            'paid_amount': '10000.00',
+        })
+        self.assertTrue(ser.is_valid(), ser.errors)
+        ser.save()
+        self.assertEqual(kotak_bank.get_available_balance(), Decimal('482000.00'))
+
+        user = get_user_model().objects.create_user(username='trading-div-viewer', password='pw')
+        user.profile.company = self.company
+        user.profile.role = 'ADMIN'
+        user.profile.is_approved = True
+        user.profile.save()
+        gl_req = APIRequestFactory().get(
+            f'/api/accounts/general-ledger/?company_id={self.company.id}&party={trading_unit.name}'
+        )
+        force_authenticate(gl_req, user=user)
+        gl_res = GeneralLedgerAPIView.as_view()(gl_req)
+        self.assertEqual(gl_res.status_code, 200)
+        vouchers = [(row['voucher_no'], row['account'], row['debit']) for row in gl_res.data]
+        self.assertIn(('PAY-0573', kotak_bank.ledger_name, 472000.0), vouchers)
+        self.assertIn(('PAY-0574', kotak_bank.ledger_name, 10000.0), vouchers)
+
+    def test_head_office_petty_cash_bank_withdrawal_salary_and_ledger(self):
+        from accounts.unit_ops_views import (
+            DepartmentRequestListCreateAPIView,
+            DepartmentRequestResolveAPIView,
+            UnitPettyCashAPIView,
+        )
+
+        ho_unit = BusinessUnit.objects.filter(company=self.company, unit_type='HO').first()
+        self.assertIsNotNone(ho_unit)
+        ho_bank = CompanyBankAccount.objects.create(
+            company=self.company,
+            unit=None,
+            account_name='HDFC- Capital & Loan Account',
+            purpose='CAPITAL_LOAN',
+            opening_balance='500000.00',
+        )
+        admin_user = get_user_model().objects.create_user(username='ho-admin', password='pw')
+        admin_user.profile.company = self.company
+        admin_user.profile.role = 'ADMIN'
+        admin_user.profile.is_approved = True
+        admin_user.profile.save()
+
+        factory = APIRequestFactory()
+
+        # 1. HO Bank Cash Withdrawal (+) into Head Office Cash Counter
+        wd_req = factory.post(
+            f'/api/accounts/petty-cash/?company_id={self.company.id}',
+            {
+                'unit_id': ho_unit.id,
+                'txn_type': 'BANK_WITHDRAWAL',
+                'bank_account_id': ho_bank.id,
+                'posting_date': '2026-12-13',
+                'amount': '50000.00',
+                'description': 'HO Counter Cash Withdrawal',
+            },
+            format='json',
+        )
+        force_authenticate(wd_req, user=admin_user)
+        wd_res = UnitPettyCashAPIView.as_view()(wd_req)
+        self.assertEqual(wd_res.status_code, 201, wd_res.data)
+
+        # 2. HO Counter Receipt (-) expense from Head Office Cash Counter
+        ce_req = factory.post(
+            f'/api/accounts/petty-cash/?company_id={self.company.id}',
+            {
+                'unit_id': ho_unit.id,
+                'txn_type': 'COUNTER_EXPENSE',
+                'posting_date': '2026-12-13',
+                'party_or_payee': 'Office Courier',
+                'expense_head': 'Courier & Office Misc',
+                'amount': '2500.00',
+                'description': 'HO Counter Courier',
+            },
+            format='json',
+        )
+        force_authenticate(ce_req, user=admin_user)
+        ce_res = UnitPettyCashAPIView.as_view()(ce_req)
+        self.assertEqual(ce_res.status_code, 201, ce_res.data)
+
+        # 3. HO Salary Sheet (1 Cash + 1 Bank) -> Approve -> Pay
+        sal_req = factory.post(
+            f'/api/accounts/requests/?company_id={self.company.id}',
+            {
+                'from_unit_id': ho_unit.id,
+                'request_type': 'SALARY',
+                'title': 'Dec 2026 HO Staff Salary',
+                'line_items': [
+                    {'worker_name': 'Ramesh Clerk', 'gross_amount': 20000, 'amount': 20000, 'payout_mode': 'BANK'},
+                    {'worker_name': 'Suresh Peon', 'gross_amount': 12000, 'amount': 12000, 'payout_mode': 'CASH'},
+                ],
+                'amount': 32000,
+            },
+            format='json',
+        )
+        force_authenticate(sal_req, user=admin_user)
+        sal_res = DepartmentRequestListCreateAPIView.as_view()(sal_req)
+        self.assertEqual(sal_res.status_code, 201, sal_res.data)
+        req_id = sal_res.data['id']
+
+        app_req = factory.post(
+            f'/api/accounts/requests/{req_id}/resolve/?company_id={self.company.id}',
+            {'action': 'APPROVE'},
+            format='json',
+        )
+        force_authenticate(app_req, user=admin_user)
+        self.assertEqual(DepartmentRequestResolveAPIView.as_view()(app_req, pk=req_id).status_code, 200)
+
+        pay_req = factory.post(
+            f'/api/accounts/requests/{req_id}/resolve/?company_id={self.company.id}',
+            {'action': 'PAY_SALARY', 'bank_account_id': ho_bank.id},
+            format='json',
+        )
+        force_authenticate(pay_req, user=admin_user)
+        pay_res = DepartmentRequestResolveAPIView.as_view()(pay_req, pk=req_id)
+        self.assertEqual(pay_res.status_code, 200, pay_res.data)
+
+        # Verify HO balances & GL statement
+        pc_req = factory.get(f'/api/accounts/petty-cash/?company_id={self.company.id}&unit_id={ho_unit.id}')
+        force_authenticate(pc_req, user=admin_user)
+        pc_res = UnitPettyCashAPIView.as_view()(pc_req)
+        self.assertEqual(pc_res.status_code, 200)
+        ho_bal = next(b for b in pc_res.data['unit_balances'] if b['unit_id'] == ho_unit.id)
+        self.assertEqual(ho_bal['available_cash_balance'], 35500.0)
+        self.assertEqual(ho_bank.get_available_balance(), Decimal('430000.00'))
+
+        gl_req = factory.get(
+            f'/api/accounts/general-ledger/?company_id={self.company.id}&party={ho_unit.name}'
+        )
+        force_authenticate(gl_req, user=admin_user)
+        gl_res = GeneralLedgerAPIView.as_view()(gl_req)
+        self.assertEqual(gl_res.status_code, 200)
+        gl_vtypes = {row['voucher_type'] for row in gl_res.data}
+        self.assertIn('Bank Cash Withdrawal', gl_vtypes)
+        self.assertIn('Counter Receipt', gl_vtypes)
+        self.assertIn('Salary Payout', gl_vtypes)
+        self.assertFalse(
+            GLEntry.objects.filter(
+                company=self.company, unit=ho_unit, account__startswith='Inter-Division', party=ho_unit.name,
+            ).exists()
+        )

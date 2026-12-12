@@ -222,7 +222,7 @@ export const CapitalLoansTab: React.FC<CapitalLoansTabProps> = ({ activeCompany,
       {err && <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '10px 14px', borderRadius: '8px', fontSize: '13px' }}>{err}</div>}
 
       {/* Summary KPI Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '16px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '16px' }}>
         <div style={{ background: '#fff', padding: '18px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
           <span style={{ fontSize: '11px', fontWeight: 700, color: '#64748b' }}>TOTAL PARTNERS CAPITAL + ASSETS</span>
           <h3 style={{ margin: '8px 0 0 0', fontSize: '20px', color: '#0f172a' }}>{symbol} {Number(partnerSummary.total_combined_capital || 0).toFixed(2)}</h3>

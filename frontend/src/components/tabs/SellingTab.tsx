@@ -609,7 +609,7 @@ export const SellingTab: FC<SellingTabProps> = ({
       )}
 
       {/* KPI Summary Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '16px', marginBottom: '24px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '16px', marginBottom: '24px' }}>
         <div style={{ background: '#fff', padding: '18px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
           <div style={{ color: '#64748b', fontSize: '13px', fontWeight: '600' }}>Total Sales</div>
           <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#0284c7', marginTop: '6px' }}>{symbol} {Math.max(dashboardSummary.total_sales, displayInvoices.filter((x) => !String(x.invoice_number || '').toUpperCase().startsWith('PI-')).reduce((acc, x) => acc + (parseFloat(String(x.grand_total)) || 0), 0)).toFixed(2)}</div>

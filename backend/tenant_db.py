@@ -59,6 +59,50 @@ def ensure_tenant_registered(slug: str) -> str:
     return slug
 
 
+SHARED_TENANT_SHADOW_TABLES = [
+    'accounts_userprofile',
+    'accounts_company',
+    'auth_user_groups',
+    'auth_user_user_permissions',
+    'auth_group_permissions',
+    'auth_user',
+    'auth_group',
+    'auth_permission',
+    'django_admin_log',
+    'django_session',
+    'django_content_type',
+    'django_migrations',
+    'core_org_company',
+    'core_org_orguserprofile',
+    'core_org_usercompanyaccess',
+]
+
+
+def cleanup_shared_tables_in_tenant(slug: str):
+    """Re-points shared FKs to public schema and removes any shadowed shared tables from a Postgres tenant schema."""
+    if not slug or not is_postgres_mode():
+        return
+    with connections['default'].cursor() as cur:
+        cur.execute('''
+            SELECT tc.table_name, tc.constraint_name, kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_col
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.key_column_usage kcu
+              ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+            JOIN information_schema.constraint_column_usage ccu
+              ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+            WHERE tc.constraint_type = 'FOREIGN KEY'
+              AND tc.table_schema = %s
+              AND ccu.table_name IN ('accounts_company', 'accounts_userprofile', 'auth_user', 'django_content_type');
+        ''', [slug])
+        for tbl, cname, col, ref_tbl, ref_col in cur.fetchall():
+            if tbl in SHARED_TENANT_SHADOW_TABLES:
+                continue
+            cur.execute(f'ALTER TABLE "{slug}"."{tbl}" DROP CONSTRAINT IF EXISTS "{cname}";')
+            cur.execute(f'ALTER TABLE "{slug}"."{tbl}" ADD CONSTRAINT "{cname}" FOREIGN KEY ("{col}") REFERENCES public."{ref_tbl}"("{ref_col}") DEFERRABLE INITIALLY DEFERRED;')
+        for shared_tbl in SHARED_TENANT_SHADOW_TABLES:
+            cur.execute(f'DROP TABLE IF EXISTS "{slug}"."{shared_tbl}" CASCADE;')
+
+
 def provision_tenant_tables(slug: str):
     """Creates all isolated tables for a newly created or existing company slug."""
     if not slug:
@@ -68,37 +112,24 @@ def provision_tenant_tables(slug: str):
     if is_postgres_mode():
         with connections['default'].cursor() as cur:
             cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{slug}";')
+            cur.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_schema = %s AND table_name = 'accounts_glentry';",
+                [slug],
+            )
+            already_provisioned = cur.fetchone() is not None
+        if already_provisioned:
+            cleanup_shared_tables_in_tenant(slug)
+            return
+        with connections['default'].cursor() as cur:
             cur.execute(f'SET search_path TO "{slug}";')
         try:
             call_command('migrate', database='default', verbosity=0, interactive=False)
-            with connections['default'].cursor() as cur:
-                # Re-point FKs referencing shared tables in tenant schema to public schema
-                cur.execute('''
-                    SELECT tc.table_name, tc.constraint_name, kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_col
-                    FROM information_schema.table_constraints tc
-                    JOIN information_schema.key_column_usage kcu
-                      ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-                    JOIN information_schema.constraint_column_usage ccu
-                      ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
-                    WHERE tc.constraint_type = 'FOREIGN KEY'
-                      AND tc.table_schema = %s
-                      AND ccu.table_name IN ('accounts_company', 'accounts_userprofile', 'auth_user', 'django_content_type');
-                ''', [slug])
-                for tbl, cname, col, ref_tbl, ref_col in cur.fetchall():
-                    cur.execute(f'ALTER TABLE "{slug}"."{tbl}" DROP CONSTRAINT IF EXISTS "{cname}";')
-                    cur.execute(f'ALTER TABLE "{slug}"."{tbl}" ADD CONSTRAINT "{cname}" FOREIGN KEY ("{col}") REFERENCES public."{ref_tbl}"("{ref_col}") DEFERRABLE INITIALLY DEFERRED;')
-                # Drop duplicate shared tables inside tenant schema so public is the single source of truth
-                for shared_tbl in [
-                    'accounts_userprofile', 'accounts_company',
-                    'auth_user_groups', 'auth_user_user_permissions', 'auth_group_permissions',
-                    'auth_user', 'auth_group', 'auth_permission',
-                    'django_admin_log', 'django_session', 'django_content_type', 'django_migrations',
-                    'core_org_company'
-                ]:
-                    cur.execute(f'DROP TABLE IF EXISTS "{slug}"."{shared_tbl}" CASCADE;')
         finally:
-            with connections['default'].cursor() as cur:
-                cur.execute('SET search_path TO public;')
+            try:
+                cleanup_shared_tables_in_tenant(slug)
+            finally:
+                with connections['default'].cursor() as cur:
+                    cur.execute('SET search_path TO public;')
     else:
         call_command('migrate', database=alias, verbosity=0, interactive=False)
 

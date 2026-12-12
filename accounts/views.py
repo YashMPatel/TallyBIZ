@@ -581,15 +581,71 @@ class GeneralLedgerAPIView(APIView):
                 filters['unit_id'] = int(unit_id)
 
         entries = GLEntry.objects.filter(**filters).select_related('unit')
+        if company:
+            entries = entries.filter(company=company)
         if party_filter:
-            entries = entries.filter(party__iexact=party_filter)
+            matched_division_unit = None
+            if not account or account == 'all':
+                unit_qs = BusinessUnit.objects.filter(
+                    name__iexact=party_filter,
+                    is_active=True,
+                )
+                if company:
+                    unit_qs = unit_qs.filter(company=company)
+                matched_division_unit = unit_qs.first()
+            if matched_division_unit:
+                direct_party_qs = entries.filter(party__iexact=party_filter)
+                existing_pairs = set(direct_party_qs.values_list('voucher_type', 'voucher_no'))
+                bank_cash_account_q = (
+                    Q(account__istartswith='bank')
+                    | Q(account__istartswith='cash')
+                    | Q(account__iexact='unit petty cash')
+                )
+                bank_cash_outflow_q = (
+                    Q(
+                        credit__gt=0,
+                        voucher_type__in=[
+                            'Request Settlement',
+                            'Salary Payout',
+                            'Counter Receipt',
+                            'Payment Entry',
+                            'Asset Purchase',
+                            'Bank Cash Withdrawal',
+                            'Cash Deposit to Bank',
+                        ],
+                    )
+                    & bank_cash_account_q
+                )
+                bank_cash_inflow_q = (
+                    Q(
+                        debit__gt=0,
+                        voucher_type__in=[
+                            'Payment Entry',
+                            'Cash Received Voucher',
+                            'Bank Cash Withdrawal',
+                            'Cash Deposit to Bank',
+                        ],
+                    )
+                    & bank_cash_account_q
+                )
+                unit_pay_qs = entries.filter(unit=matched_division_unit).filter(
+                    bank_cash_outflow_q | bank_cash_inflow_q
+                )
+                if existing_pairs:
+                    dup_q = Q()
+                    for vt, vn in existing_pairs:
+                        dup_q |= Q(voucher_type=vt, voucher_no=vn)
+                    unit_pay_qs = unit_pay_qs.exclude(dup_q)
+                entries = entries.filter(
+                    Q(id__in=direct_party_qs.values('id')) | Q(id__in=unit_pay_qs.values('id'))
+                )
+            else:
+                entries = entries.filter(party__iexact=party_filter)
         if ho_unit_filter is not None:
             entries = entries.filter(
                 Q(unit_id=ho_unit_filter) |
                 Q(voucher_type__in=['Counter Receipt', 'Cash Received Voucher'])
             )
-        if company:
-            entries = entries.filter(company=company)
 
         # Exact account drill-down: never allow names such as
         # "Bank - KOTAK Sales & Pur" to match a Sales Income ledger.
@@ -830,7 +886,18 @@ class GeneralLedgerAPIView(APIView):
                     pay_status = 'PAID' if (v_no_clean, party_clean) in salary_paid_keys else 'UNPAID'
                 elif v_type_l == 'salary payout':
                     pay_status = 'PAID'
-            elif 'payment entry' in v_type_l or 'counter receipt' in v_type_l or 'cash received' in v_type_l:
+            elif 'bank cash withdrawal' in v_type_l or 'cash deposit to bank' in v_type_l:
+                amt = row.debit + row.credit
+                row_gross = amt
+                row_net = amt
+                pay_status = 'CONTRA'
+            elif (
+                'payment entry' in v_type_l
+                or 'counter receipt' in v_type_l
+                or 'cash received' in v_type_l
+                or 'request settlement' in v_type_l
+                or 'asset purchase' in v_type_l
+            ):
                 amt = row.debit + row.credit
                 row_gross = amt
                 row_net = amt

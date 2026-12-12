@@ -1,5 +1,7 @@
 {
-  "version": "1.1.3",
-  "releaseNotes": "Unit Bank Direct Expense Deduction, Clean Expense Labels & Saved Desktop Login",
-  "downloadUrl": "https://tallybiz.yantresh.com/downloads/TallyBIZ-ERP-Setup-1.1.3.exe"
+  "version": "1.1.4",
+  "build": "202612130025",
+  "appUrl": "https://tallybiz.yantresh.com/",
+  "releaseNotes": "Head Office Cash Counter, Bank Withdrawal, Petty Cash & Salary Sheet enabled + Desktop live sync",
+  "downloadUrl": "https://tallybiz.yantresh.com/downloads/TallyBIZ-ERP-Setup-1.1.4.exe"
 }

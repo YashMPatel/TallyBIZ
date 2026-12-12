@@ -1,24 +1,36 @@
 import React, { useEffect, useState } from 'react';
 import { DownloadCloud, CheckCircle2, RefreshCw } from 'lucide-react';
 import pkg from '../../package.json';
+import localVersionMeta from '../../public/version.json';
 
 interface RemoteVersionInfo {
   version: string;
+  build?: string;
+  appUrl?: string;
   releaseNotes?: string;
   downloadUrl?: string;
 }
 
-function isNewerVersion(remote: string, current: string): boolean {
+function compareSemver(remote: string, current: string): number {
   const rParts = remote.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
   const cParts = current.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
   const len = Math.max(rParts.length, cParts.length);
   for (let i = 0; i < len; i++) {
     const r = rParts[i] || 0;
     const c = cParts[i] || 0;
-    if (r > c) return true;
-    if (r < c) return false;
+    if (r > c) return 1;
+    if (r < c) return -1;
   }
-  return false;
+  return 0;
+}
+
+function isNewerBuildOrVersion(remote: RemoteVersionInfo, currentVersion: string, currentBuild: string): boolean {
+  const cmp = compareSemver(remote.version, currentVersion);
+  if (cmp > 0) return true;
+  if (cmp < 0) return false;
+  const rBuild = String(remote.build || '').trim();
+  const cBuild = String(currentBuild || '').trim();
+  return Boolean(rBuild && (!cBuild || rBuild > cBuild));
 }
 
 export const AppVersionBanner: React.FC<{ compact?: boolean; inline?: boolean }> = ({
@@ -26,6 +38,7 @@ export const AppVersionBanner: React.FC<{ compact?: boolean; inline?: boolean }>
   inline = false,
 }) => {
   const currentVersion = pkg.version || '1.1.0';
+  const currentBuild = String((localVersionMeta as any)?.build || '');
   const [remoteInfo, setRemoteInfo] = useState<RemoteVersionInfo | null>(null);
   const [installing, setInstalling] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -41,7 +54,7 @@ export const AppVersionBanner: React.FC<{ compact?: boolean; inline?: boolean }>
       .then((res) => (res.ok ? res.json() : null))
       .then((data: RemoteVersionInfo | null) => {
         if (!active || !data?.version) return;
-        if (isNewerVersion(data.version, currentVersion)) {
+        if (isNewerBuildOrVersion(data, currentVersion, currentBuild)) {
           setRemoteInfo(data);
         }
       })
@@ -50,18 +63,25 @@ export const AppVersionBanner: React.FC<{ compact?: boolean; inline?: boolean }>
     return () => {
       active = false;
     };
-  }, [currentVersion]);
+  }, [currentVersion, currentBuild]);
+
+  const isSameVersionLiveBuild = Boolean(
+    remoteInfo && compareSemver(remoteInfo.version, currentVersion) === 0
+  );
 
   const handleInstall = async () => {
     setInstalling(true);
-    setStatusMsg('Downloading latest update...');
+    setStatusMsg(isSameVersionLiveBuild ? 'Syncing latest app update...' : 'Downloading latest update...');
     try {
       const desktopBridge = (window as any)?.tallyDesktop;
       const dlUrl =
         remoteInfo?.downloadUrl ||
         `https://tallybiz.yantresh.com/downloads/TallyBIZ-ERP-Setup-${remoteInfo?.version}.exe`;
 
-      if (desktopBridge?.installUpdate) {
+      if (isSameVersionLiveBuild && desktopBridge?.syncLiveUpdate) {
+        await desktopBridge.syncLiveUpdate(remoteInfo?.appUrl || 'https://tallybiz.yantresh.com/');
+        setStatusMsg('Synced to latest update!');
+      } else if (desktopBridge?.installUpdate) {
         await desktopBridge.installUpdate(dlUrl);
         setStatusMsg('Installer launched! Complete setup to finish updating.');
       } else {

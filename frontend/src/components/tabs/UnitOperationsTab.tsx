@@ -83,10 +83,21 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
   const activeUnit = businessUnits.find((u) => String(u.id) === String(activeUnitId));
   const isHOorAll = activeUnitId === 'all' || activeUnit?.unit_type === 'HO';
 
+  const allUnitsList = businessUnits;
   const divisionUnits = businessUnits.filter((u) => u.unit_type !== 'HO');
-  const getDefaultUnitId = () => {
-    if (activeUnitId !== 'all' && activeUnit?.unit_type !== 'HO') return String(activeUnitId);
-    return String(divisionUnits[0]?.id || businessUnits[0]?.id || '');
+  const getDefaultUnitId = (preferNonHO = false) => {
+    if (preferNonHO) {
+      if (activeUnitId !== 'all' && activeUnit?.unit_type !== 'HO') return String(activeUnitId);
+      return String(divisionUnits[0]?.id || businessUnits[0]?.id || '');
+    }
+    if (activeUnitId !== 'all' && activeUnit) return String(activeUnit.id);
+    const hoUnit = businessUnits.find((u) => u.unit_type === 'HO');
+    return String(hoUnit?.id || businessUnits[0]?.id || '');
+  };
+  const matchesUnitBank = (bank: any, unitId: unknown) => {
+    const unitObj = businessUnits.find((u) => String(u.id) === String(unitId || ''));
+    if (String(bank?.unit_id || '') === String(unitId || '')) return true;
+    return Boolean(unitObj?.unit_type === 'HO' && !bank?.unit_id);
   };
 
   const formatBankLabel = (bk: any) => {
@@ -500,9 +511,9 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     setExpCategory(presetTopUp ? 'Petty Cash Credit Top-Up Request' : EXPENSE_CATEGORIES[0]);
     setExpMode(presetTopUp ? 'HO_REQUEST' : 'COUNTER_RECEIPT');
     setExpPaymentMode(presetTopUp ? 'ONLINE' : 'CASH');
-    const defUnit = getDefaultUnitId();
+    const defUnit = getDefaultUnitId(presetTopUp);
     setExpUnitId(defUnit);
-    const defUnitBank = banks.find((b: any) => String(b.unit_id || '') === String(defUnit)) || visibleBanks[0];
+    const defUnitBank = banks.find((b: any) => matchesUnitBank(b, defUnit)) || visibleBanks[0];
     setExpBankId(String(defUnitBank?.id || ''));
     setExpPayee('');
     setExpAmount('');
@@ -608,9 +619,12 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
     setErr('');
     setMsg('');
     setCbAction('BANK_WITHDRAWAL');
-    setCbUnitId(getDefaultUnitId());
-    setCbFromBankId(String(visibleBanks[0]?.id || ''));
-    setCbToBankId(String(visibleBanks[1]?.id || visibleBanks[0]?.id || ''));
+    const defUnit = getDefaultUnitId();
+    setCbUnitId(defUnit);
+    const defUnitBank = banks.find((b: any) => matchesUnitBank(b, defUnit)) || visibleBanks[0];
+    setCbFromBankId(String(defUnitBank?.id || ''));
+    const altBank = banks.find((b: any) => String(b.id) !== String(defUnitBank?.id || '')) || defUnitBank;
+    setCbToBankId(String(altBank?.id || ''));
     setCbAmount('');
     setCbRemarks('');
     setShowCashBankModal(true);
@@ -760,7 +774,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
         if (bankTotal > 0) {
           const payoutBank = banks.find((bank: any) =>
             String(bank.id) === String(selectedBankId || '')
-            && String(bank.unit_id || '') === String(requestRow.from_unit_id)
+            && matchesUnitBank(bank, requestRow.from_unit_id)
           );
           if (!payoutBank) {
             setErr('Select an active Unit Bank account for this division.');
@@ -774,7 +788,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
         }
       }
       const targetUnitBank = banks.find((bank: any) =>
-        String(bank.unit_id || '') === String(requestRow?.from_unit_id || '')
+        matchesUnitBank(bank, requestRow?.from_unit_id)
       );
       const res = await fetch(`${API_BASE}/accounts/requests/${reqId}/resolve/?company_id=${activeCompany.id}`, {
         method: 'POST',
@@ -1013,7 +1027,8 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
             {filteredHubRequests.map((r) => {
               const hasWorkerRows = Array.isArray(r.line_items) && r.line_items.length > 0;
               const curMode = resolveModes[r.id] || { mode: 'FUND_UNIT_BANK' as const, bankId: String(banks[0]?.id || '') };
-              const salaryBanks = banks.filter((bank: any) => String(bank.unit_id || '') === String(r.from_unit_id));
+              const isRequestFromHO = businessUnits.find((u) => String(u.id) === String(r.from_unit_id))?.unit_type === 'HO';
+              const salaryBanks = banks.filter((bank: any) => matchesUnitBank(bank, r.from_unit_id));
               const headOfficeBanks = banks.filter((bank: any) =>
                 !bank.unit_id || String(bank.unit_name || '').toLowerCase().includes('head office')
               );
@@ -1164,7 +1179,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                           <>
                             {r.request_type === 'SALARY' ? (
                               <>
-                                {isHOorAll && (
+                                {isHOorAll && !isRequestFromHO && (
                                   <>
                                     <select
                                       value={selectedHeadOfficeBankId}
@@ -1259,7 +1274,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                                           >
                                             <CheckCircle size={13} /> Pay from Selected Bank &amp; Post GL
                                           </button>
-                                          {isHOorAll && headOfficeBanks.length > 0 && (
+                                          {isHOorAll && !isRequestFromHO && headOfficeBanks.length > 0 && (
                                             <button
                                               type="button"
                                               onClick={() => void handleResolveRequest(r.id, 'PAY_AND_POST', 'FUND_UNIT_BANK', undefined, selectedHoFundBankId)}
@@ -1522,7 +1537,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                     disabled={!isHOorAll}
                     style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px', boxSizing: 'border-box' }}
                   >
-                    {(divisionUnits.length ? divisionUnits : businessUnits).map((u) => (
+                    {(allUnitsList.length ? allUnitsList : divisionUnits).map((u) => (
                       <option key={u.id} value={String(u.id)}>{u.name}</option>
                     ))}
                   </select>
@@ -2115,13 +2130,15 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
                     onChange={(e) => {
                       const nextU = e.target.value;
                       setExpUnitId(nextU);
-                      const unitBk = banks.find((b: any) => String(b.unit_id || '') === String(nextU));
+                      const unitBk = banks.find((b: any) => matchesUnitBank(b, nextU));
                       if (unitBk) setExpBankId(String(unitBk.id));
                     }}
                     disabled={!isHOorAll}
                     style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}
                   >
-                    {(divisionUnits.length ? divisionUnits : businessUnits).map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
+                    {(expCategory === 'Petty Cash Credit Top-Up Request' ? (divisionUnits.length ? divisionUnits : allUnitsList) : allUnitsList).map((u) => (
+                      <option key={u.id} value={String(u.id)}>{u.name}</option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -2132,13 +2149,13 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
 
               {(expMode as string) === 'UNIT_BANK_DIRECT' && expCategory !== 'Petty Cash Credit Top-Up Request' && (
                 <div>
-                  <label style={{ fontSize: '12px', fontWeight: 600 }}>Pay From Unit Bank Account *</label>
+                  <label style={{ fontSize: '12px', fontWeight: 600 }}>Pay From Unit / HO Bank Account *</label>
                   <select
                     value={expBankId}
                     onChange={(e) => setExpBankId(e.target.value)}
                     style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #10b981', background: '#f0fdf4', marginTop: '4px', fontWeight: 600 }}
                   >
-                    {banks.filter((b: any) => String(b.unit_id || '') === String(expUnitId)).map((bk: any) => (
+                    {banks.filter((b: any) => matchesUnitBank(b, expUnitId)).map((bk: any) => (
                       <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
                     ))}
                   </select>
@@ -2193,8 +2210,24 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
             <form onSubmit={handleSubmitCashBank} style={{ display: 'flex', flexDirection: 'column', gap: '11px' }}>
               <div>
                 <label style={{ fontSize: '12px', fontWeight: 600 }}>Transaction Type *</label>
-                <select value={cbAction} onChange={(e) => setCbAction(e.target.value as any)} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}>
-                  <option value="BANK_WITHDRAWAL">Bank Cash Withdrawal to Division Counter (+)</option>
+                <select
+                  value={cbAction}
+                  onChange={(e) => {
+                    const nextAct = e.target.value as any;
+                    setCbAction(nextAct);
+                    if (nextAct === 'HO_ALLOCATION') {
+                      const nextDiv = String(divisionUnits[0]?.id || cbUnitId);
+                      setCbUnitId(nextDiv);
+                      const hoBk = banks.find((b: any) => !b.unit_id || String(b.unit_name || '').toLowerCase().includes('head office')) || visibleBanks[0];
+                      if (hoBk) setCbFromBankId(String(hoBk.id));
+                    } else if (nextAct === 'BANK_WITHDRAWAL' || nextAct === 'CASH_DEPOSIT') {
+                      const unitBk = banks.find((b: any) => matchesUnitBank(b, cbUnitId)) || visibleBanks[0];
+                      if (unitBk) setCbFromBankId(String(unitBk.id));
+                    }
+                  }}
+                  style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}
+                >
+                  <option value="BANK_WITHDRAWAL">Bank Cash Withdrawal to Counter (+)</option>
                   <option value="CASH_DEPOSIT">Deposit Counter Cash Back to Bank (-)</option>
                   {isHOorAll && <option value="HO_ALLOCATION">Head Office Direct Cash Allocation (+)</option>}
                   {isHOorAll && <option value="BANK_TO_BANK">HO Bank to Division Bank Transfer</option>}
@@ -2204,8 +2237,22 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               {cbAction !== 'BANK_TO_BANK' && (
                 <div>
                   <label style={{ fontSize: '12px', fontWeight: 600 }}>Division / Unit *</label>
-                  <select value={cbUnitId} onChange={(e) => setCbUnitId(e.target.value)} disabled={!isHOorAll} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}>
-                    {(divisionUnits.length ? divisionUnits : businessUnits).map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
+                  <select
+                    value={cbUnitId}
+                    onChange={(e) => {
+                      const nextU = e.target.value;
+                      setCbUnitId(nextU);
+                      if (cbAction !== 'HO_ALLOCATION') {
+                        const unitBk = banks.find((b: any) => matchesUnitBank(b, nextU));
+                        if (unitBk) setCbFromBankId(String(unitBk.id));
+                      }
+                    }}
+                    disabled={!isHOorAll}
+                    style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}
+                  >
+                    {(cbAction === 'HO_ALLOCATION' ? (divisionUnits.length ? divisionUnits : allUnitsList) : allUnitsList).map((u) => (
+                      <option key={u.id} value={String(u.id)}>{u.name}</option>
+                    ))}
                   </select>
                 </div>
               )}
@@ -2213,10 +2260,13 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               <div style={{ display: 'grid', gridTemplateColumns: cbAction === 'BANK_TO_BANK' ? '1fr 1fr' : '1fr', gap: '10px' }}>
                 <div>
                   <label style={{ fontSize: '12px', fontWeight: 600 }}>
-                    {cbAction === 'CASH_DEPOSIT' ? 'Deposit To Bank *' : cbAction === 'BANK_TO_BANK' ? 'From HO Bank *' : 'Division Bank Account *'}
+                    {cbAction === 'CASH_DEPOSIT' ? 'Deposit To Bank *' : cbAction === 'BANK_TO_BANK' ? 'From HO Bank *' : 'Division / HO Bank Account *'}
                   </label>
                   <select value={cbFromBankId} onChange={(e) => setCbFromBankId(e.target.value)} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}>
-                    {visibleBanks.map((bk: any) => (
+                    {((cbAction === 'BANK_WITHDRAWAL' || cbAction === 'CASH_DEPOSIT')
+                      ? (banks.some((b: any) => matchesUnitBank(b, cbUnitId)) ? banks.filter((b: any) => matchesUnitBank(b, cbUnitId)) : visibleBanks)
+                      : visibleBanks
+                    ).map((bk: any) => (
                       <option key={bk.id} value={String(bk.id)}>{formatBankLabel(bk)}</option>
                     ))}
                   </select>
@@ -2269,7 +2319,7 @@ export const UnitOperationsTab: React.FC<UnitOperationsTabProps> = ({
               <div>
                 <label style={{ fontSize: '12px', fontWeight: 600 }}>Division / Unit *</label>
                 <select value={scrapUnitId} onChange={(e) => setScrapUnitId(e.target.value)} disabled={!isHOorAll} style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #cbd5e1', marginTop: '4px' }}>
-                  {(divisionUnits.length ? divisionUnits : businessUnits).map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
+                  {(allUnitsList.length ? allUnitsList : divisionUnits).map((u) => <option key={u.id} value={String(u.id)}>{u.name}</option>)}
                 </select>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>

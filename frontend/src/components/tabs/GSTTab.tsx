@@ -152,7 +152,7 @@ export const GSTTab: FC<GSTTabProps> = ({ gstData = [] }) => {
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '16px', marginBottom: '22px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '16px', marginBottom: '22px' }}>
         <div style={{ background: '#fff', padding: '18px', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
           <span style={{ fontSize: '11px', color: '#64748b', fontWeight: 'bold', textTransform: 'uppercase' }}>OUTPUT GST (GSTR-1)</span>
           <h3 style={{ margin: '6px 0 4px 0', fontSize: '21px', color: '#dc2626' }}>
